@@ -3,6 +3,7 @@
 // 每个数字都标了参考树 E:\GitHub\Blender-VSE\blender（Blender 5.4）里的出处。
 #include "app.h"
 
+#include "ClassRonin_QRData.h"  // 作者面板的二维码像素（200×200，RLE BGR）
 #include "gesture.h"
 #include "text.h"
 #include "waveform.h"
@@ -421,8 +422,8 @@ static float props_gutter(const App &a) { return a.props.w > 0.0f ? props_scroll
 
 // ================================================================ 顶栏
 //
-// 四个下拉菜单 + 一颗导出：默认（保存/恢复启动默认）、面板（面板左侧/右侧）、
-// 下载（检测/下载 FFmpeg）、网络（预览网格），最后是「导出」。
+// 四个下拉菜单 + 作者 + 一颗导出：默认（保存/恢复启动默认）、面板（面板左侧/右侧）、
+// 下载（检测/下载 FFmpeg）、网络（预览网格）、作者（作者面板），最后是「导出」。
 // 导出用的是现成的命令入口（kHitCmd | kCmdExport），左键分发本来就把 kHitCmd 整段
 // 交给 run_cmd，顶栏不需要新加判定。打开、设置两个入口按要求撤下，命令和键位都还在：
 // 打开 = Ctrl+O（或直接把文件拖进窗口）、导出 = Ctrl+F12、面板换边还有分界线右键。
@@ -441,11 +442,108 @@ static void draw_topbar(App &a) {
     const int id = kHitMenu | it.menu;
     ui::but_pulldown(r, a.blk, id, hr.next(w), t, a.hover == id);
   }
+  // 作者：和四个下拉同一身（同一行高、同一个 ▼ 的位置），但它放下的不是菜单，是一块
+  // 只有内容的小面板（居中摆在窗口里，见 draw_author）⇒ 打开期间保持「按下」的高亮，
+  // 一眼看出它正开着。
+  const std::wstring au = L"作者";
+  const int auid = kHitCmd | kCmdAuthor;
+  ui::but_pulldown(r, a.blk, auid,
+                   hr.next(r.text_width(au, btheme::font_px) + 2.0f * pad_h()), au,
+                   a.hover == auid || a.author_open);
   const std::wstring ex = L"导出";
   const int exid = kHitCmd | kCmdExport;
   ui::but_push(r, a.blk, exid,
                hr.next(r.text_width(ex, btheme::font_px) + 2.0f * pad_h()), ex,
                a.hover == exid);
+}
+
+// ================================================================ 作者面板
+//
+// 需求：顶栏「网络」和「导出」中间一颗「作者」，点开是一块居中的小面板 ——
+// 只有三样内容（名字 / 一句话 / 二维码），底部没有任何按钮，也没有关闭按钮；
+// 点面板外就收起。所以这里不画标题栏、不登记可点控件，只有一块底色 + 三样内容。
+//
+// 宽度：两行字里「ClassRonin」140px、「请我喝杯咖啡」200px，二维码 200×200 ——
+// 字号由「量出来再缩到目标宽」定（不写死字号），换字体或换 DPI 宽度仍是那个数。
+// 二维码的像素来自 ClassRonin_QRData（200×200 的 RLE BGR，解一次成 BGRA 走现成的纹理通道）。
+static constexpr float kAuthorW = 200.0f;       // 内容列宽 = 二维码宽 = 那句话的宽度
+static constexpr float kAuthorNameW = 140.0f;   // 名字那一行的宽度
+static constexpr float kAuthorPad = 12.0f;      // 面板内边距
+static constexpr uint64_t kAuthorQrToken = 0x51524A31ull;  // "QR1"：同一张图只上传一次
+
+// 把一行字缩放到正好 target 宽：先按两倍字号量一次，再按量出来的宽修正一次
+// （GDI 的字宽与字号线性，第二次就收敛）。
+static int author_fit_px(const Render2D &r, const std::wstring &s, float target) {
+  const int base = btheme::font_px * 2;
+  const float w0 = r.text_width(s, base);
+  if (w0 <= 0.0f) return base;
+  int px = std::max(1, int(std::lround(double(base) * double(target) / double(w0))));
+  const float w1 = r.text_width(s, px);
+  if (w1 > 0.0f) px = std::max(1, int(std::lround(double(px) * double(target) / double(w1))));
+  return px;
+}
+
+static const std::wstring &author_name() {
+  static const std::wstring s = L"ClassRonin";
+  return s;
+}
+static const std::wstring &author_tag() {
+  static const std::wstring s = L"请我喝杯咖啡";
+  return s;
+}
+
+// 二维码像素：解一次，之后一直用同一份（模块自己声明「不拥有输出内存、不碰图形 API」，
+// 上传与缓存交给 Render2D 的 scratch 那一套）。
+static const uint8_t *author_qr_bgra() {
+  static std::vector<uint8_t> px;
+  if (px.empty()) ClassRonin::QRCode::Decode(px, ClassRonin::QRCode::PixelFormat::Bgra32);
+  return px.empty() ? nullptr : px.data();
+}
+
+// 面板矩形：整块居中摆在窗口里（两条中线都居中）。高度 = 内边距 + 两行字 + 二维码，
+// 字高按调好的字号量 ⇒ 绘制、命中、「点面板外收起」三处读的是同一个矩形。
+Rect author_panel_rect(const App &a) {
+  const Render2D &r = a.r2d;
+  float h = 2.0f * kAuthorPad + kAuthorW;
+  h += float(r.text_height(author_fit_px(r, author_name(), kAuthorNameW))) + 6.0f;
+  h += float(r.text_height(author_fit_px(r, author_tag(), kAuthorW))) + 10.0f;
+  const float w = kAuthorW + 2.0f * kAuthorPad;
+  return {(float(r.width()) - w) * 0.5f, (float(r.height()) - h) * 0.5f, w, h};
+}
+
+static void draw_author(App &a) {
+  if (!a.author_open) return;
+  const Rect box = author_panel_rect(a);
+  if (box.w <= 0.0f) return;
+  Render2D &r = a.r2d;
+  // 底色/描边照弹出菜单那一套（wcol_menu_back：外描边 0x242424、内底 0x181818）。
+  const btheme::Wcol &wb = btheme::wcol_menu_back;
+  const float rad = btheme::radius(wb.roundness);
+  r.rrect(box, rad, wb.inner);
+  r.rring(box, rad, btheme::pixelsize, wb.outline);
+  const float x = box.x + kAuthorPad;
+  float y = box.y + kAuthorPad;
+  const float cx = x + kAuthorW * 0.5f;  // 三样东西都以这 200px 的中线对齐
+  // 名字 140px（需求），那句话 200px：两个字号各自按目标宽量出来。
+  const int npx = author_fit_px(r, author_name(), kAuthorNameW);
+  r.text(cx - r.text_width(author_name(), npx) * 0.5f, y, author_name(), npx,
+         Color{0xff, 0xa5, 0x00});  // 橙（#FFA500）
+  y += float(r.text_height(npx)) + 6.0f;
+  const int tpx = author_fit_px(r, author_tag(), kAuthorW);
+  r.text(cx - r.text_width(author_tag(), tpx) * 0.5f, y, author_tag(), tpx,
+         Color{0xff, 0xff, 0xff});  // 白
+  y += float(r.text_height(tpx)) + 10.0f;
+  if (const uint8_t *qr = author_qr_bgra())
+    r.image({x, y, kAuthorW, kAuthorW}, qr, ClassRonin::QRCode::Width, ClassRonin::QRCode::Height,
+            Color{}, 0, 0, 0, 0, kAuthorQrToken);
+  // 整块登记成一条命中影子：悬停落在面板上时不再点亮它底下的控件。左键在
+  // a.blk.hit 之前就被面板自己接走（main.cpp），所以这里不需要可点的 id 语义。
+  ui::Item it;
+  it.rect = box;
+  it.id = kHitAuthor;
+  it.type = ui::Type::Label;
+  it.hot = box.contains(float(a.mouse_x), float(a.mouse_y));
+  a.blk.add(it);
 }
 
 
@@ -601,9 +699,14 @@ static void draw_viewport(App &a) {
       int cl = int(c->crop_l * sx), cr = int(c->crop_r * sx);
       int ct = int(c->crop_t * sy), cb = int(c->crop_b * sy);
       const XformAt x = xform_at(*c, a.project.fmt, a.project.playhead);
-      r.image_affine(src, float(x.ofs_x) * sp.x, float(-x.ofs_y) * sp.y, float(x.scale_x),
-                     float(x.scale_y), float(x.rotation), bgra, fw, fh, Color{}, cl, cr, ct, cb,
-                     token, c->flip_x, c->flip_y, float(c->origin_x), float(c->origin_y));
+      // 分辨率曲线折成倍率（与取景框、导出同一处）：分辨率 = 这一格画面在画布上的像素尺寸，
+      // 静态网格由 clip_source_size 给，曲线只改「多大」，不改裁到哪一块。
+      double rx = 1.0, ry = 1.0;
+      res_ratio_at(*c, sw, sh, double(a.cur_frame()), &rx, &ry);
+      r.image_affine(src, float(x.ofs_x) * sp.x, float(-x.ofs_y) * sp.y,
+                     float(x.scale_x * rx), float(x.scale_y * ry), float(x.rotation), bgra, fw,
+                     fh, Color{}, cl, cr, ct, cb, token, c->flip_x, c->flip_y,
+                     float(c->origin_x), float(c->origin_y));
     }
     r.pop_clip();
     if (waiting) {
@@ -1270,7 +1373,7 @@ static void deco_dot(App &a, const Rect &box, int field, int anim) {
   a.blk.add(it);
 }
 
-// XY 成对锁按钮：位置X/Y 共用一把，缩放X/Y 共用一把，画在关键帧装饰点的左边。
+// XY 成对锁按钮：位置X/Y 共用一把，缩放X/Y 共用一把，分辨率X/Y 共用一把，画在关键帧装饰点的左边。
 // 图标是一把小锁：锁着 = 锁环合在锁体上；解锁 = 环提起并歪到一侧（一眼看出这对断开）。
 // 状态存在 App 里、是界面偏好而不是条带数据 ⇒ 两个片段共用同一套锁，
 // 并且跟着「保存启动默认」走（settings.txt 的 lock 行）。
@@ -1318,11 +1421,12 @@ static void prop_row(App &a, PropRows &pr, const std::wstring &label, int id, bo
   const bool act = pr.active && row_active;
   Render2D &r = a.r2d;
   Rect v = pr.split_row(r, label, act ? btheme::panel_text : dim_text());
-  // 变换那五行（位置XY/缩放XY/旋转）可动画，速度行的「曲线」是变速键 —— 都让出右边一格给装饰点。
-  const bool deco = act && ((id >= kFOfsX && id <= kFRotation) || id == kFSpeed);
-  // 位置/缩放这四行再多让一格给成对锁。
-  const bool lock =
-      act && (id == kFOfsX || id == kFOfsY || id == kFScaleX || id == kFScaleY);
+  // 可动画的行（位置XY / 缩放XY / 旋转 / 分辨率XY）都让出右边一格给装饰点；
+  // 速度行的「曲线」是变速键，也让一格。
+  const bool deco = act && ((id >= kFOfsX && id <= kFStripResY) || id == kFSpeed);
+  // 三对成对的（位置XY / 缩放XY / 分辨率XY）再多让一格给锁。
+  const bool lock = act && (id == kFOfsX || id == kFOfsY || id == kFScaleX || id == kFScaleY ||
+                            id == kFStripResX || id == kFStripResY);
   int anim = 0;
   Rect db, lb;
   if (deco) {
@@ -1338,7 +1442,13 @@ static void prop_row(App &a, PropRows &pr, const std::wstring &label, int id, bo
     v.w -= unit;
   }
   num_cell(a, v, id, c, act, slider, anim);
-  if (lock) lock_box(a, lb, id, id <= kFOfsY ? a.lock_pos : a.lock_scale);
+  if (lock) {
+    // 三把锁各管一对，点哪一行都切同一把（成对的意义就是「这两行别再各走各的」）。
+    const bool lk = (id == kFOfsX || id == kFOfsY)      ? a.lock_pos
+                    : (id == kFStripResX || id == kFStripResY) ? a.lock_res
+                                                              : a.lock_scale;
+    lock_box(a, lb, id, lk);
+  }
   if (deco) deco_dot(a, db, id, anim);
 }
 
@@ -1477,17 +1587,26 @@ static bool panel_shown(const App &a, int idx) {
 
 static int panel_rows(const App &a, int idx) {
   const PanelSpec &p = kPanelSpecs[idx];
+  // 变换组里那两行「片段分辨率」只在视频分组出现：Blender 的文本条带整组没有分辨率
+  // （properties_strip.py:316-320 只有内容/Wrap Width，rna 只有 font_size 那几档），
+  // 所以文字分组不添这两行。
+  if (idx == kPXform) return p.rows + (a.panel_kind == kStripText ? 0 : 2);
   if (p.extra_rows == 0) return p.rows;
   bool custom = false;
   fps_label(a, &custom);
   return p.rows + (custom ? p.extra_rows : 0);
 }
 
+static float panel_gaps(const App &a, int idx) {
+  // 变换组多出来的那两行前面还有一格间隔（片段分辨率与位置之间）。
+  return kPanelSpecs[idx].gaps + (idx == kPXform && a.panel_kind != kStripText ? 1.0f : 0.0f);
+}
+
 static float panel_h(const App &a, int idx) {
   const float pad = 0.25f * btheme::u(1.0f);
   const float header_h = btheme::u(1.25f);
   if (!a.panel_open[idx]) return header_h;
-  return header_h + panel_rows(a, idx) * btheme::u(1.0f) + kPanelSpecs[idx].gaps * pad +
+  return header_h + panel_rows(a, idx) * btheme::u(1.0f) + panel_gaps(a, idx) * pad +
          pad * 2.0f;
 }
 
@@ -1606,6 +1725,16 @@ static void draw_props(App &a) {
     PropRows pr = begin_panel(a, kPXform, y);
     pr.active = strip_active;
     if (pr.rows) {
+      // 片段自己的分辨率（不是格式那一组的画布分辨率）：这一条影片/图片有多少像素，
+      // 画布上就按这么多像素 1:1 摆，裁切的单位也是它（ops.cpp 的 clip_size 是唯一所有者）。
+      // 文本条带没有这一档（Blender 的文本组只有内容/字号/行距/边距），声带没有画面，
+      // 所以选中的不是影片时这两行置灰：条目照常画（组高不由选中状态变），点不动。
+      if (a.panel_kind != kStripText) {
+        const bool has_pic = c && c->kind == kStripMovie;
+        prop_row(a, pr, L"分辨率 X", kFStripResX, false, has_pic);
+        prop_row(a, pr, L"Y", kFStripResY, false, has_pic);
+        pr.gap();
+      }
       prop_row(a, pr, L"位置 X", kFOfsX, false);
       prop_row(a, pr, L"Y", kFOfsY, false);
       pr.gap();
@@ -1699,8 +1828,9 @@ static void draw_props(App &a) {
   // ---- 输出（RENDER_PT_encoding_video/audio 的 FFmpeg 分支）
   // 四行 = properties_output.py:592 constant_rate_factor、:616-620 video_bitrate、
   // :604 ffmpeg_preset、:658 audio_codec。
-  // 容器和文件名不在这一组里：容器只有一个（导出的就是 MP4，见 export.cpp），文件名的落点是
-  // 导出对话框那颗「保存」，都无须在面板占一行。导出这颗按钮按要求摆在顶栏，不在这里。
+  // 容器和文件名都不在面板里占行：容器只有一个（导出的就是 MP4，见 export.cpp），
+  // 文件名跟着第一只导入的视频自动排（见 ops.cpp 的 export_target_path），没有输入栏。
+  // 导出这颗按钮按要求摆在顶栏，不在这里。
   if (panel_shown(a, kPOutput)) {
     PropRows pr = begin_panel(a, kPOutput, y);
     if (pr.rows) {
@@ -1826,6 +1956,7 @@ void draw(App &a) {
            btheme::shade(btheme::window_back, hot ? 0x50 : 0x3a));
   }
   draw_status(a);
+  draw_author(a);
   a.pop.draw(r);
 
   // 自动化验证：FLIP_DISCARD 下后备缓冲只有在本帧 Present 之前内容确定，故在此读回。

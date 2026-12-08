@@ -583,6 +583,14 @@ void on_lbutton_down(App &a, int x, int y) {
     trace(b);
   }
 
+  // 作者面板是这一击最上面的一层：面板里点什么都不动作，点面板外就收起，
+  // 而且这一击不再落到下面的控件上（和 Blender 的 popup 吃掉点击同一个口径）。
+  if (a.author_open) {
+    const Rect box = author_panel_rect(a);
+    if (!box.contains(fx, fy)) a.author_open = false;
+    a.dirty = kRegionAll;
+    return;
+  }
   // 模态变换进行中：左键 = 确认（transform 的模态处理把 LMB 当 commit）。
   if (modal_active(a)) {
     modal_end(a, true);
@@ -842,6 +850,12 @@ void on_key(App &a, WORD vk) {
     int r = a.pop.on_key(WORD(vk));
     if (r > 0) run_cmd(a, r);
     if (r != 0) a.dirty = kRegionAll;
+    return;
+  }
+  // 作者面板：Esc 收起（它没有关闭按钮，键盘总得有一条退路）。其余按键照常。
+  if (a.author_open && vk == VK_ESCAPE) {
+    a.author_open = false;
+    a.dirty = kRegionAll;
     return;
   }
   // 输入期间不吃编辑快捷键（同 Blender 的 uiNumberField），但光标能动：

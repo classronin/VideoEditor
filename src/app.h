@@ -121,7 +121,10 @@ constexpr int kHitCmd = 0x0010000,     // | Cmd
             kHitChan = 0x0030000,      // | (track << 3) | ChanKind
             kHitPanel = 0x0040000,     // | 面板下标（折叠/展开，对应 Blender 点面板标题）
             kHitDeco = 0x0080000,      // | Field —— 属性行右侧那颗关键帧装饰点
-            kHitLock = 0x0090000;      // | Field —— 位置XY/缩放XY 行上的成对锁定按钮（值 = 这一行的 Field）
+            kHitLock = 0x0090000,      // | Field —— 位置XY/缩放XY 行上的成对锁定按钮（值 = 这一行的 Field）
+            // 作者面板的整块：它只是「别让悬停落到面板底下的控件上」的一条命中的影子，
+            // 左键在 a.blk.hit 之前就被面板自己接走了（main.cpp 的 on_lbutton_down）。
+            kHitAuthor = 0x00A0000;
 
 // 上面那张码表的解码：谁造这个 id（draw.cpp 的控件）、谁拆它（main.cpp 的左键、ops.cpp 的右键），
 // 用的都是同一对读法 —— 所以它跟着码表放在这里，不属于某一个 .cpp。
@@ -198,6 +201,9 @@ enum Cmd : int {
   kCmdToggleSeconds, kCmdToggleScrub, kCmdToggleSidebar, kCmdRefresh,
   kCmdPanelLeft, kCmdPanelRight,  // 面板换边（顶栏「面板」与分界线右键两个入口共用）
   kCmdToggleGrid,  // 顶栏「网络」：预览画幅上的等分网格 + 中心十字（做跟踪时找画面中心）
+  // 顶栏「作者」（网络 与 导出 之间）：开/关作者面板 —— 一块只有内容的小面板，
+  // 没有按钮、没有关闭按钮，点面板外就收起（见 draw.cpp 的 draw_author / author_panel_rect）。
+  kCmdAuthor,
   // 变换清零（sequencer.strip_transform_clear）
   kCmdClearPos, kCmdClearScale, kCmdClearRot, kCmdClearAll,
   // 属性行的关键帧菜单：ANIM_OT_keyframe_insert_button / _delete_button /
@@ -242,7 +248,15 @@ enum Field : int {
   // 这一行之前，加在后面就会被当成条带属性。
   kFProjectLast = kFBitrate,
   // strip.transform（rna_sequencer.cc:2276-2317）
-  kFOfsX, kFOfsY, kFScaleX, kFScaleY, kFRotation, kFOriginX, kFOriginY,
+  kFOfsX, kFOfsY, kFScaleX, kFScaleY, kFRotation,
+  // 片段自己的分辨率（像素，0 = 跟源）。与格式那两格（kFResX/Y）不是一回事：
+  // 格式是画布，这是片段这幅画自己的像素网格。只有影片/图片这一组有（文本条带没有，
+  // 见 properties_strip.py:316-320 的文本组）。
+  // 它们排在旋转后面，因为这也是「画面大小」的通道：这一段 id - kFOfsX 就是曲线下标
+  // （kChResX/kChResY），锁「保持宽高比」和那颗菱形才挂得上。Origin 不在这段里 ——
+  // Blender 的 origin 没有曲线，本工程也不给它加。
+  kFStripResX, kFStripResY,
+  kFOriginX, kFOriginY,
   // strip.crop（rna_sequencer.cc:2209-2231）
   kFCropMinX, kFCropMaxX, kFCropMinY, kFCropMaxY,
   // 条带速度（百分数）：SEQUENCER_OT_retiming_segment_speed_set 的 speed 属性
@@ -256,7 +270,7 @@ enum Field : int {
   // 文本条带的样式（TextVars，见 types.h）。三段各自连成一片，判断都用区间：
   //   粗体/斜体接在布尔那段后面，和镜像走同一个 prop_toggle；
   //   内容是唯一的字符串行（回车换行、Ctrl+回车提交，点到框外也提交），不拖也不按数值解析；
-  //   再往后是数值档。字号..圆度不能插进 kFOfsX..kFRotation，那一段的 id 减一下标
+  //   再往后是数值档。字号..圆度不能插进 kFOfsX..kFStripResY，那一段的 id 减一下标
   //   就是动画曲线的通道号。
   kFTextBold, kFTextItalic,
   kFTextContent,
@@ -490,7 +504,13 @@ struct App {
   // 缩放锁定 = 两轴同一个值；位置锁定 = 两轴同一个增量（「X=Y」对位移没有意义，
   // 位移能锁的只有「一起走多远」）。默认全锁：改一个轴不会把另一个甩掉。
   // 预览里拖取景框 = 二维操作，两轴本来就要一起写，所以它绕过位置锁（见 prop_apply 的 pair）。
-  bool lock_pos = true, lock_scale = true;
+  // 分辨率那一对是后加的第三把：锁上 = 保持宽高比（改一轴，另一轴按同一倍率跟）——
+  // 「两轴同一个值」对 1920×1080 没有意义，「同一个增量」会把比例拉歪。
+  bool lock_pos = true, lock_scale = true, lock_res = true;
+
+  // 「作者」面板：顶栏「作者」那颗按钮开 / 关，整块居中摆在窗口里。打开时点面板外收起，
+  // 面板本身没有按钮也没有关闭按钮（需求原话：底部没有任何按钮和关闭按钮，也没有别的多余东西）。
+  bool author_open = false;
 
   // 指针交互：外壳这一层只剩「此刻哪一次按下正在进行」这一格槽。
   // 谁被点中、这一次按下要记住哪些中间量（起点、按下时刻的快照、换算系数、抓取范围），
@@ -518,8 +538,9 @@ struct App {
   // 才注入的，而导出默认在进消息循环前就跑完了 —— 拖完键再导出的最终曲线根本来不及导出。
   double export_at = -1.0;
   std::wstring export_path;
-  // 本次会话第一次「打开文件」的那个文件所在目录，导出对话框就从这里起步。
-  // 只认第一次（之后再开别处的文件也不改），关掉窗口即失效 —— 不进设置文件。
+  // 本次会话第一次「打开文件」的那个文件所在目录。导出名跟着第一只视频走，只有工程里
+  // 没有视频（纯文本）时才拿它当兜底目录。只认第一次（之后再开别处的文件也不改），
+  // 关掉窗口即失效 —— 不进设置文件。
   std::wstring open_dir;
 
   // ---- 便捷访问
@@ -597,10 +618,13 @@ double x_time(const App &a, float x);
 Rect fit_box(const App &a);
 Rect view_rect(const App &a);
 Rect clip_base_rect(const App &a, const Clip &c, const Rect &box);
-// 条带那一幅「源画面」有多大，单位 = 输出像素：影片问 probe，文本问排版器。
-// 定画面尺寸、摆取景框四角、把裁切量换成纹素坐标三处都读这里 —— 源尺寸在别处再算一遍
-// 就是两个所有者，会出现「框和画各走各的」。
+// 条带那一幅「源画面」有多大，单位 = 输出像素：影片问 probe（有 Clip::res_w/h 就用它），
+// 文本问排版器。定画面尺寸、摆取景框四角、把裁切量换成纹素坐标三处都读这里 —— 源尺寸在
+// 别处再算一遍就是两个所有者，会出现「框和画各走各的」。
 void clip_source_size(const App &a, const Clip &c, int *w, int *h);
+// 同一个答案的「无 App 版」：导出那边手里只有 Project（export.cpp 的 build_layer），
+// 它的 sw/sh 必须和预览出自同一句。clip_source_size 就是这份实现加一个 fmt.width。
+void clip_size(const Clip &c, int fmt_width, int *w, int *h);
 // 1 输出像素在屏幕上占多少像素，横竖各一个（画面上那两行位移的单位是「格式面板的分辨率」）。
 // 预览里画画面、算取景框四角、把鼠标拖动换成位移三处都读它，所以只有这一个算法。
 struct ScreenPx {
@@ -804,7 +828,7 @@ std::wstring crf_label(int crf);   // 行上的当前值：有名用名，无名
 void set_speed(App &a, int preset);   // ffmpeg_preset：最低 11 / 良好 10 / 实时 12
 void set_audio(App &a, bool none);    // audio_codec：false = AAC，true = NONE
 void open_dialog(App &a);
-void export_dialog(App &a);
+void export_now(App &a);  // 名字自动排：第一只导入视频的原名 + "-VE<n>.mp4"
 void start_export(App &a, const std::wstring &path);
 void commit_edit(App &a, bool apply);
 void begin_edit(App &a, int id, const std::wstring &current);  // 数值按钮进入键入态
@@ -812,6 +836,10 @@ void commit_rename(App &a, bool apply);
 
 // ---------------------------------------------------------------- 绘制
 void draw(App &a);
+
+// 作者面板（顶栏「作者」打开的那一块）：矩形由 draw.cpp 按那颗按钮的位置与内容量出来，
+// 绘制与 main.cpp 的「点面板外收起」读同一个函数 —— 不各自再算一遍。
+Rect author_panel_rect(const App &a);
 
 // 下面两处几何由 draw.cpp 按 Blender 的度量算出，main.cpp 的命中测试复用同一套数字，
 // 保证「看到的」和「点到的」是同一个矩形。

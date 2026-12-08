@@ -492,18 +492,26 @@ Rect clip_base_rect(const App &a, const Clip &c, const Rect &box) {
   return {box.x + (box.w - w) * 0.5f, box.y + (box.h - h) * 0.5f, w, h};
 }
 
-void clip_source_size(const App &a, const Clip &c, int *w, int *h) {
+void clip_size(const Clip &c, int fmt_width, int *w, int *h) {
   // 文本的「源」就是排版器现排出来的那张位图，它的像素就是输出像素
   // （Blender 的 text_size 同样以渲染缓冲像素计，text_effect_line_size_get :797-807）。
   // 画布宽只因为方框边距是它的比例才参与，所以传格式面板的宽。
+  // 文本没有片段分辨率这一档：Blender 的文本条带整组只有内容/字号/行距/边距
+  // （properties_strip.py:316-320），没有 Resolution 可抄。
   if (c.kind == kStripText) {
-    const txt::Bitmap *bm = txt::bitmap(c.text, a.project.fmt.width);
+    const txt::Bitmap *bm = txt::bitmap(c.text, fmt_width);
     *w = bm ? bm->w : 0;
     *h = bm ? bm->h : 0;
     return;
   }
-  *w = c.info ? c.info->width : 0;
-  *h = c.info ? c.info->height : 0;
+  const int sw = c.info ? c.info->width : 0, sh = c.info ? c.info->height : 0;
+  // 片段自己的分辨率：写过就用它，0 = 跟源，两轴各管各的（res_w 只管横）。
+  *w = c.res_w > 0 ? c.res_w : sw;
+  *h = c.res_h > 0 ? c.res_h : sh;
+}
+
+void clip_source_size(const App &a, const Clip &c, int *w, int *h) {
+  clip_size(c, a.project.fmt.width, w, h);
 }
 
 // 1 输出像素在屏幕上占多少像素，横竖各一个：横 = 画幅屏幕宽 ÷ 格式面板的宽，
@@ -539,15 +547,20 @@ void clip_screen_quad(const App &a, const Clip &c, const Rect &box, float *pts, 
                            hh * (v0 * 2 - 1), hw * (u1 * 2 - 1), hh * (v1 * 2 - 1),
                            hw * (u0 * 2 - 1), hh * (v1 * 2 - 1)};
   const XformAt x = xform_at(c, a.project.fmt, a.project.playhead);
+  // 分辨率曲线折成倍率：与画上去的那幅画、与导出的 pos_w/h 读同一个数（res_ratio_at），
+  // 这里少乘一次，框就会在分辨率动画时和画面分家。
+  double rrx = 1.0, rry = 1.0;
+  res_ratio_at(c, sw, sh, double(a.cur_frame()), &rrx, &rry);
+  const float kx = float(x.scale_x * rrx), ky = float(x.scale_y * rry);
   const float omx = r.w * (float(c.origin_x) - 0.5f), omy = r.h * (0.5f - float(c.origin_y));
   const float rad = float(x.rotation) * 3.14159265f / 180.0f;
   const float co = cosf(rad), si = sinf(rad);
   const float dx = float(x.ofs_x) * sp.x, dy = float(-x.ofs_y) * sp.y;
-  const float sx_ = omx * float(x.scale_x), sy_ = omy * float(x.scale_y);
+  const float sx_ = omx * kx, sy_ = omy * ky;
   const float cx = bx + dx + omx - (sx_ * co - sy_ * si);
   const float cy = by + dy + omy - (sx_ * si + sy_ * co);
   for (int i = 0; i < 4; ++i) {
-    const float px = corner[i * 2] * float(x.scale_x), py = corner[i * 2 + 1] * float(x.scale_y);
+    const float px = corner[i * 2] * kx, py = corner[i * 2 + 1] * ky;
     float qx = cx + px * co - py * si, qy = cy + px * si + py * co;
     if (c.flip_x) qx = 2 * bx - qx;
     if (c.flip_y) qy = 2 * by - qy;
@@ -1390,6 +1403,9 @@ const PropSpec &prop_spec(int id) {
   static const PropSpec rot{-big, big, -big, big, 5, 2, true};
   static const PropSpec origin{0, 1, 0, 1, 1, 3, true};
   static const PropSpec crop{0, 4096, 0, 4096, 1, 0, false};
+  // 片段分辨率（本工程自加，RNA 里没有这一档）：0 = 跟源，所以硬下限是 0；上限与格式的
+  // 分辨率同一档（PROP_INT range(4, 65536)），整数像素。
+  static const PropSpec clip_res{1, 65536, 0, 65536, 1, 0, false};
   // 速度：RNA_def_float("speed", 100.0f, 0.001f, FLT_MAX, …, 0.1f, FLT_MAX)
   // （sequencer_retiming.cc:701-709）—— 百分数，硬下限 0.001，软下限 0.1，无上限。
   // 未声明 precision ⇒ Blender 的浮点默认 2 位小数。
@@ -1428,6 +1444,7 @@ const PropSpec &prop_spec(int id) {
     case kFRotation: return rot;
     case kFOriginX: case kFOriginY: return origin;
     case kFCropMinX: case kFCropMaxX: case kFCropMinY: case kFCropMaxY: return crop;
+    case kFStripResX: case kFStripResY: return clip_res;
     case kFSpeed: return speed;
     case kFTextSize: return t_size;
     case kFTextLineSpacing: return t_line;
@@ -1508,10 +1525,10 @@ double prop_value(App &a, int id, Clip *c) {
     if (id == kFSpeed && retiming_keys_are_selected(a)) return strip_speed_get(a, nullptr) * 100.0;
     return 0.0;
   }
-  // 变换 5 个通道：挂了曲线就读当前帧的求值值。Blender 的 AnimSys 每帧把求值结果
-  // 写回 Strip 本身（anim_sys.cc:574-597），面板的 getter 拿到的就是动画之后的数，
-  // 所以这里不是「额外加的一层」，而是同一个读取口。
-  if (id >= kFOfsX && id <= kFRotation) {
+  // 可动画通道（transform 的 5 条 + 片段分辨率的 2 条）：挂了曲线就读当前帧的求值值。
+  // Blender 的 AnimSys 每帧把求值结果写回 Strip 本身（anim_sys.cc:574-597），面板的
+  // getter 拿到的就是动画之后的数，所以这里不是「额外加的一层」，而是同一个读取口。
+  if (id >= kFOfsX && id <= kFStripResY) {
     const FCurve &fcu = c->anim[id - kFOfsX];
     if (!fcu.empty()) return fcu.eval(double(a.cur_frame()));
   }
@@ -1527,6 +1544,14 @@ double prop_value(App &a, int id, Clip *c) {
     case kFCropMaxX: return c->crop_r;   // crop.max_x = “Right”
     case kFCropMaxY: return c->crop_t;   // crop.max_y = “Top”（:2211）
     case kFCropMinY: return c->crop_b;   // crop.min_y = “Bottom”（:2217）
+    // 片段分辨率：显示的是「此刻生效的那一个数」—— 显式值，没写过就是跟源，
+    // 与 clip_size 同一处答案（面板上看到的数就是画面实际用的像素网格）。
+    case kFStripResX:
+    case kFStripResY: {
+      int w = 0, h = 0;
+      clip_size(*c, a.project.fmt.width, &w, &h);
+      return id == kFStripResX ? w : h;
+    }
     // 面板按 Blender 的 speed 属性显示百分数，读数走 strip_speed_get（:581-603）：
     // 条带模式 = 右把手那把键收尾的那一段（最后一段），键选中模式 = 选中那把键收尾的段。
     case kFSpeed: return strip_speed_get(a, c) * 100.0;
@@ -1578,11 +1603,38 @@ static void xform_write(App &a, Clip *c, int id, double v) {
     case kFOfsY: c->ofs_y = v; break;
     case kFScaleX: c->scale_x = v; break;
     case kFScaleY: c->scale_y = v; break;
-    default: c->rotation = v; break;
+    case kFRotation: c->rotation = v; break;
+    case kFStripResX: c->res_w = int(std::lround(v)); break;
+    case kFStripResY: c->res_h = int(std::lround(v)); break;
+    default: return;  // 不在可动画通道里：一个字都不写
   }
 }
 
-// 这一行的成对伙伴，只有锁着才算伙伴：位置锁管位置X/Y，缩放锁管缩放X/Y；旋转、速度没有伙伴。
+// 分辨率写的是像素，而导出链路（yuv420p 上的裁切/缩放、libx264）不收奇数宽高 ⇒ 奇数向上
+// 收成偶数。0 保留：它是「跟源」，不是「零像素」。
+static double even_px(double v) {
+  int n = int(std::lround(v));
+  if (n > 0 && (n & 1)) n++;
+  return double(n);
+}
+
+// 裁切以片段像素为单位：画面变小以后旧裁切可能把它裁没（uv 会反转、导出的 crop 会越界），
+// 所以按新网格收一次，至少留 2 像素。写分辨率、以及清掉分辨率曲线回落成静态值时都走这一处。
+static void clamp_crop_to_size(App &a, Clip &c) {
+  int w = 0, h = 0;
+  clip_size(c, a.project.fmt.width, &w, &h);
+  if (w > 0) {
+    c.crop_l = std::min(c.crop_l, std::max(0, w - 2));
+    c.crop_r = std::min(c.crop_r, std::max(0, w - 2 - c.crop_l));
+  }
+  if (h > 0) {
+    c.crop_t = std::min(c.crop_t, std::max(0, h - 2));
+    c.crop_b = std::min(c.crop_b, std::max(0, h - 2 - c.crop_t));
+  }
+}
+
+// 这一行的成对伙伴，只有锁着才算伙伴：位置锁管位置X/Y，缩放锁管缩放X/Y，分辨率锁管分辨率X/Y；
+// 旋转、速度没有伙伴。
 // 「伙伴是谁、什么时候才算伙伴」只有这一处答案，改值和打关键帧都照它办，否则同一个承诺会有
 // 两套说法（数值行两轴一起写、菱形却只给一轴挂键，锁就只管一半）。
 static int locked_partner(const App &a, int field) {
@@ -1595,6 +1647,10 @@ static int locked_partner(const App &a, int field) {
       return a.lock_scale ? kFScaleY : 0;
     case kFScaleY:
       return a.lock_scale ? kFScaleX : 0;
+    case kFStripResX:
+      return a.lock_res ? kFStripResY : 0;
+    case kFStripResY:
+      return a.lock_res ? kFStripResX : 0;
     default:
       return 0;
   }
@@ -1691,6 +1747,30 @@ bool prop_apply(App &a, int id, Clip *c, double v, bool pair) {
     return true;
   }
   if (!c) return false;
+  // 片段分辨率：画面在画布上的像素尺寸。挂了曲线 ⇒ 改值 = 在当前帧落一个键（和变换那几条
+  // 同一个写入口 xform_write），标量只在没有曲线时才写。
+  // 成对锁 = 保持宽高比：伙伴的新值 = 伙伴旧值 × (本行新值 ÷ 本行旧值)，两边都收成偶数。
+  // 「同一个值」对 1920×1080 没有意义，「同一个增量」会把比例拉歪，所以它不复用缩放那一支。
+  // 先算伙伴再写本行：倍率的分母是本行旧值，写完再读就是拿改过的数当基准。
+  if (id == kFStripResX || id == kFStripResY) {
+    const int partner = pair ? locked_partner(a, id) : 0;
+    const double ov = prop_value(a, id, c);
+    const double op = partner ? prop_value(a, partner, c) : 0.0;
+    const double nv = even_px(v);
+    if (partner && ov > 0.0 && op > 0.0) xform_write(a, c, partner, even_px(op * nv / ov));
+    xform_write(a, c, id, nv);
+    clamp_crop_to_size(a, *c);
+    if (trace_fp) {
+      wchar_t tb[160];
+      swprintf(tb, 160, L"res set id=%d v=%d pair=%d lock=%d -> %dx%d crop=%d,%d,%d,%d", id,
+               int(std::lround(nv)), int(pair), int(a.lock_res), c->res_w, c->res_h, c->crop_l,
+               c->crop_r, c->crop_t, c->crop_b);
+      trace(tb);
+    }
+    a.dirty |= kRViewport | kRProps | kRLanes;
+    sync_preview(a);
+    return true;
+  }
   // 变换的五个可动画通道。曲线非空 ⇒ 这个通道已经是动画的：改值 = 在当前帧插/替换一个键，
   // 走 Blender 的 INSERTKEY_NEEDED 判定（见 fcurve.cpp 的 set_at_if_needed）。标量之后再也没人读，
   // 因为 AnimSys 每帧用求值值覆盖 Strip 里的常量（anim_sys.cc:574-597），面板和渲染看到的是
@@ -1776,6 +1856,10 @@ void xform_lock_toggle(App &a, int field) {
     a.lock_scale = !a.lock_scale;
     set_status(a, a.lock_scale ? L"缩放 X/Y 已锁定：两轴同一个值（不变形）"
                               : L"缩放 X/Y 已解锁：可以只拉一轴");
+  } else if (field == kFStripResX || field == kFStripResY) {
+    a.lock_res = !a.lock_res;
+    set_status(a, a.lock_res ? L"分辨率 X/Y 已锁定：保持宽高比，改一轴另一轴按同一倍率跟"
+                             : L"分辨率 X/Y 已解锁：宽高各改各的（会变形）");
   } else {
     return;
   }
@@ -1799,7 +1883,7 @@ int key_field_state(App &a, int field) {
       }
     return st;
   }
-  if (field < kFOfsX || field > kFRotation) return 0;
+  if (field < kFOfsX || field > kFStripResY) return 0;
   const FCurve &fcu = c->anim[field - kFOfsX];
   if (fcu.empty()) return 0;
   int st = kKeyAnimated;
@@ -1831,8 +1915,16 @@ static void keyframe_cmd_one(App &a, Clip *c, int field, int cmd) {
     case kCmdKeyClear: {
       // 清除关键帧 = 整条曲线没了，属性停在最后求值到的那个数上（Blender 的 DNA 值
       // 就是 AnimSys 上一帧写进去的值）。曲线空掉之后面板回到读标量。
-      double *scalar[kAnimCount] = {&c->ofs_x, &c->ofs_y, &c->scale_x, &c->scale_y, &c->rotation};
-      *scalar[ch] = fcu.empty() ? *scalar[ch] : double(fcu.eval(fr));
+      // 分辨率那两格是 int，写回时取整并收偶数（它可能刚从一条浮点曲线上下来）。
+      const double last = fcu.empty() ? 0.0 : double(fcu.eval(fr));
+      if (ch == kChResX || ch == kChResY) {
+        int &slot = ch == kChResX ? c->res_w : c->res_h;
+        slot = fcu.empty() ? slot : int(even_px(last));
+        clamp_crop_to_size(a, *c);
+      } else {
+        double *scalar[kChResX] = {&c->ofs_x, &c->ofs_y, &c->scale_x, &c->scale_y, &c->rotation};
+        *scalar[ch] = fcu.empty() ? *scalar[ch] : last;
+      }
       fcu = FCurve{};
       break;
     }
@@ -1844,7 +1936,7 @@ static void keyframe_cmd_one(App &a, Clip *c, int field, int cmd) {
 // _clear_button（interface_context_menu.cc:639-719 决定哪几项出现）。
 void keyframe_menu_cmd(App &a, int cmd) {
   Clip *c = props_clip(a);
-  if (!c || a.key_field < kFOfsX || a.key_field > kFRotation) {
+  if (!c || a.key_field < kFOfsX || a.key_field > kFStripResY) {
     set_status(a, L"这一行没有可打关键帧的属性");
     return;
   }
@@ -1912,7 +2004,7 @@ void keyframe_dot_click(App &a, int field) {
     speed_dot_click(a, c);
     return;
   }
-  if (field < kFOfsX || field > kFRotation) return;
+  if (field < kFOfsX || field > kFStripResY) return;
   const bool keyed = (key_field_state(a, field) & kKeyAtFrame) != 0;
   a.key_field = field;
   keyframe_menu_cmd(a, keyed ? kCmdKeyDelete : kCmdKeyInsert);
@@ -1965,8 +2057,13 @@ void sync_preview(App &a) {
     // 两者都没有源文件可解。
     if (c->kind != kStripMovie) continue;
     // 解码尺寸按「条带在屏幕上的大小」要：画面不再缩放适配（见 clip_base_rect），源比画布大时
-    // 屏幕上占的像素比画布还多，按画布解码等于把小图放大糊掉。上限取源本身——超源解码没有信息。
-    const int sw = c->info->width, sh = c->info->height;
+    // 屏幕上占的像素比画布还多，按画布解码等于把小图放大糊掉。上限取片段的像素网格
+    // （Clip::res_w/h，没写过就是源本身）—— 声明得比源还大时也不必解那么细，源里没有
+    // 更多信息；声明得比源小时按声明解就够了（导出也是先重采样到这个网格）。
+    int sw = 0, sh = 0;
+    clip_source_size(a, *c, &sw, &sh);
+    if (c->info->width > 0) sw = std::min(sw, c->info->width);
+    if (c->info->height > 0) sh = std::min(sh, c->info->height);
     double dw = std::min(box.w * double(sw) / double(std::max(1, f.width)), double(sw));
     double dh = std::min(box.h * double(sh) / double(std::max(1, f.height)), double(sh));
     int pw = int(dw / 64.0) * 64;
@@ -2210,8 +2307,8 @@ void add_source(App &a, const std::wstring &path, double at, int track) {
 }
 
 void import_paths(App &a, const std::vector<std::wstring> &paths, double at, int track) {
-  // 本次会话第一次打开文件 ⇒ 记住那个目录，导出对话框以后就从它起步（只认第一次，
-  // 关掉窗口就没了，所以也不写进设置文件）。
+  // 本次会话第一次打开文件 ⇒ 记住那个目录（纯文本工程导出时的兜底目录；有视频时
+  // 导出名跟视频自己的目录走）。只认第一次，关掉窗口就没了，所以也不写进设置文件。
   if (a.open_dir.empty() && !paths.empty()) {
     std::wstring p0 = paths.front();
     // 命令行传进来的路径可以是正斜杠，而 shell 只认反斜杠的那个（SHCreateItemFromParsingName
@@ -3520,7 +3617,8 @@ void start_export(App &a, const std::wstring &path) {
   std::wstring err;
   a.export_reported = false;
   if (a.exporter.start(a.project, path, &err)) {
-    set_status(a, L"导出中…");
+    // 状态条带上成片的完整路径：这张名字是自动排的，用户得看得见东西落在了哪儿。
+    set_status(a, L"导出中… " + path);
     trace(L"export started -> " + path);
   } else {
     set_status(a, L"导出失败：" + err);
@@ -3529,44 +3627,84 @@ void start_export(App &a, const std::wstring &path) {
   }
 }
 
-void export_dialog(App &a) {
-  IFileSaveDialog *dlg = nullptr;
-  if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg)))) return;
-  COMDLG_FILTERSPEC filters[] = {{L"MP4 (H.264/AAC)", L"*.mp4"}, {L"所有文件", L"*.*"}};
-  dlg->SetFileTypes(2, filters);
-  dlg->SetOptions(FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM);
-  dlg->SetDefaultExtension(L"mp4");
-  // 文件名只在保存对话框里写，左侧面板不再占一格；这里只是初始建议名。
-  dlg->SetFileName(L"未命名");
-  // 起点 = 本次会话第一次打开文件的那个目录（需求：打开文件等于导出的路径）。
-  if (!a.open_dir.empty()) {
-    IShellItem *folder = nullptr;
-    const HRESULT hr = SHCreateItemFromParsingName(a.open_dir.c_str(), nullptr,
-                                                   IID_PPV_ARGS(&folder));
-    if (SUCCEEDED(hr)) {
-      dlg->SetFolder(folder);
-      folder->Release();
-    }
-    wchar_t wb[512];
-    swprintf(wb, 512, L"export dialog: 起点目录=%ls（SetFolder hr=%08X）",
-             a.open_dir.c_str(), unsigned(hr));
-    trace(wb);
+// 路径切成目录 / 主干 / 扩展名（含点）。只认最后一个分隔符和名字里的最后一个点，
+// 与 add_source 里取 label 那句是同一套切法，不为这点事引 shlwapi。
+static void split_file_path(const std::wstring &path, std::wstring *dir, std::wstring *stem,
+                            std::wstring *ext) {
+  const size_t slash = path.find_last_of(L"\\/");
+  const size_t name_at = slash == std::wstring::npos ? 0 : slash + 1;
+  const size_t dot = path.find_last_of(L'.');
+  if (dir) *dir = slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+  if (dot != std::wstring::npos && dot > name_at) {
+    if (stem) *stem = path.substr(name_at, dot - name_at);
+    if (ext) *ext = path.substr(dot);
   } else {
-    trace(L"export dialog: 还没打开过文件 ⇒ 用系统默认目录");
+    if (stem) *stem = path.substr(name_at);
+    if (ext) ext->clear();
   }
-  if (SUCCEEDED(dlg->Show(a.hwnd))) {
-    IShellItem *item = nullptr;
-    if (SUCCEEDED(dlg->GetResult(&item))) {
-      PWSTR path = nullptr;
-      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
-        start_export(a, path);
-        CoTaskMemFree(path);
-      }
-      item->Release();
+}
+
+// ---------------------------------------------------------------- 导出文件名
+//
+// 需求：成片名 = 第一只导入视频的**原名**（原样照抄，一个字节都不改）+ "-VE<n>"：
+//   导入 a.mp4         ⇒ a-VE1.mp4、a-VE2.mp4 …
+//   导入 clip-2019.mp4 ⇒ clip-2019-VE1.mp4、clip-2019-VE2.mp4 …
+// n 取第一个没被占用的号（1 和 3 在 ⇒ 2）。上一只成片（a-VE1.mp4）再当素材导入时，
+// 末尾的 "-VE1" 就是编号槽，顺着它往上数 ⇒ a-VE2.mp4，不会叠成 a-VE1-VE1。
+// 识别槽时不区分大小写（a-ve1.mp4 同样算槽），免得小写成片再叠一层。
+static void split_ve_slot(const std::wstring &stem, std::wstring *base, long long *slot) {
+  *base = stem;
+  *slot = 0;
+  const size_t n = stem.size();
+  size_t at = n;
+  while (at > 0 && stem[at - 1] >= L'0' && stem[at - 1] <= L'9') at--;
+  if (at == n || n - at > 18) return;   // 末尾没有数字，或数字段长得不像编号
+  if (at < 4) return;                   // 「前缀 + -VE + 数字」至少要 4 个字
+  const wchar_t e = stem[at - 1], v = stem[at - 2];
+  if ((e != L'E' && e != L'e') || (v != L'V' && v != L'v')) return;
+  if (stem[at - 3] != L'-') return;
+  long long val = 0;
+  for (size_t i = at; i < n; i++) val = val * 10 + (stem[i] - L'0');
+  base->erase(at - 3);
+  *slot = val;
+}
+
+// 导出目标 = 第一只视频所在目录 + 原名 + "-VE<n>.mp4"，n 取第一个不存在的号。
+// 目录跟视频走；没有视频（只排了文本）才退回 open_dir（本次会话第一次打开文件的目录），
+// 再不行就是当前目录。容器恒为 mp4：导出参数按 MP4 (H.264/AAC) 写死。
+static std::wstring export_target_path(const App &a) {
+  const Clip *first = nullptr;
+  for (const Clip &c : a.project.clips) {
+    if (c.kind == kStripMovie && !c.source_path.empty()) {
+      first = &c;
+      break;
     }
   }
-  dlg->Release();
+  std::wstring dir, stem;
+  if (first) split_file_path(first->source_path, &dir, &stem, nullptr);
+  if (dir.empty()) dir = a.open_dir;
+  if (dir.empty()) {
+    wchar_t cwd[MAX_PATH];
+    const DWORD n = GetCurrentDirectoryW(MAX_PATH, cwd);
+    if (n > 0 && n < MAX_PATH) dir.assign(cwd, n);
+  }
+  long long slot = 0;
+  std::wstring base;
+  split_ve_slot(stem, &base, &slot);
+  if (base.empty()) base = L"未命名";
+  std::wstring prefix = dir;
+  if (!prefix.empty() && prefix.back() != L'\\' && prefix.back() != L'/') prefix += L'\\';
+  prefix += base;
+  // 有槽就从槽往上数（槽本身一般正被源文件占着），没槽从 1 起。
+  for (long long n = slot > 0 ? slot : 1;; n++) {
+    const std::wstring path = prefix + L"-VE" + std::to_wstring(n) + L".mp4";
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return path;
+  }
 }
+
+// 导出入口：名字自动排（见 export_target_path），不再弹保存框。编号永远落在当前不存在的
+// 号上 ⇒ 不会覆盖任何已有文件，覆盖确认自然也不需要。
+void export_now(App &a) { start_export(a, export_target_path(a)); }
 
 // ---------------------------------------------------------------- 窗口命令
 //
@@ -3943,7 +4081,7 @@ void run_cmd(App &a, int cmd) {
   double fd = a.frame_dur();
   switch (cmd) {
     case kCmdImport: open_dialog(a); break;
-    case kCmdExport: export_dialog(a); break;
+    case kCmdExport: export_now(a); break;
     case kCmdSettingsReset: settings_reset(a); break;
     case kCmdFFmpegCheck: {
       std::wstring from;
@@ -4127,6 +4265,12 @@ void run_cmd(App &a, int cmd) {
       a.preview_grid = !a.preview_grid;
       a.dirty |= kRViewport;
       set_status(a, a.preview_grid ? L"网格开" : L"网格关");
+      break;
+    // 作者面板（顶栏「作者」）：只开 / 关这一位，不碰工程数据。开的位置由 draw.cpp 按
+    // 那颗按钮量（面板贴在它正下方）；收起除了点它自己，还有「点面板外」和 Esc。
+    case kCmdAuthor:
+      a.author_open = !a.author_open;
+      a.dirty = kRegionAll;
       break;
     // 面板换边：Blender 那里 region 的左右由 region type 的 alignment 写死在建表里
     // （space_sequencer.cc:196 的 UI 区就是 RIGHT），没有换边的算子；这条是需求要的
@@ -4321,7 +4465,7 @@ const wchar_t *cmd_keys(int cmd) {
 const wchar_t *cmd_name(int cmd) {
   switch (cmd) {
     case kCmdImport: return L"添加影片剪辑…";
-    case kCmdExport: return L"导出影片…";
+    case kCmdExport: return L"导出影片";  // 不再弹保存框：名字自动排，见 export_target_path
     case kCmdQuit: return L"退出";
     case kCmdSpeedSet: return L"设置速度";
     case kCmdRetimingKeyAdd: return L"添加变速关键帧";      // "Add Retiming Key"
@@ -4391,6 +4535,7 @@ const wchar_t *cmd_name(int cmd) {
     case kCmdPanelLeft: return L"面板左侧";
     case kCmdPanelRight: return L"面板右侧";
     case kCmdToggleGrid: return L"网格";
+    case kCmdAuthor: return L"作者";
     case kCmdRefresh: return L"全部刷新";
     case kCmdClearAll: return L"所有变换";
     case kCmdToggleFullscreen: return L"全屏";
@@ -4578,6 +4723,12 @@ void on_rbutton_down(App &a, float fx, float fy) {
     a.dirty = kRegionAll;
     return;
   }
+  // 作者面板同理：右键是它上面的一层，只负责收起。
+  if (a.author_open) {
+    a.author_open = false;
+    a.dirty = kRegionAll;
+    return;
+  }
   if (modal_active(a)) {  // 变换模态正在进行：右键 = 取消这一趟
     modal_end(a, false);
     return;
@@ -4603,7 +4754,7 @@ void on_rbutton_down(App &a, float fx, float fy) {
   const int fid = hi ? hi->id : 0;
   const int base = hit_base(fid);
   const int field = (base == kHitDeco || base == kHitLock) ? hit_val(fid) : fid;
-  a.key_field = (field >= kFOfsX && field <= kFRotation) ? field : 0;
+  a.key_field = (field >= kFOfsX && field <= kFStripResY) ? field : 0;
   if (a.key_field) {
     open_menu(a, kMPropKey, fx, fy);
     return;

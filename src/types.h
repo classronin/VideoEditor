@@ -60,13 +60,19 @@ struct VideoInfo {
   }
 };
 
-// strip.transform 的 5 个可动画浮点通道。rna_def_strip_transform
-// （rna_sequencer.cc:2267-2317）没有对任何属性 clear_flag(PROP_ANIMATABLE)，
-// 所以缩放/位移/旋转在 Blender 里本来就能打 keyframe（裁切 :2200-2266 同理，
-// 本工程的跟踪+缩放需求暂时只用到这 5 个）。
-// 顺序与 app.h 的 Field 枚举 kFOfsX..kFRotation 完全一致 ⇒ 下标 = id - kFOfsX，
+// 可动画通道。rna_def_strip_transform（rna_sequencer.cc:2267-2317）没有对任何属性
+// clear_flag(PROP_ANIMATABLE)，所以缩放/位移/旋转在 Blender 里本来就能打 keyframe
+// （裁切 :2200-2266 同理）。前 5 个就是那 5 条浮点通道。
+// 后 2 个是本工程自加的「片段分辨率」一对通道：Blender 的 RNA 里没有它（Source 面板那格
+// 是只读的源信息，properties_strip.py:585-596），但面板上这两行跟别的变换行长一个样
+// （有锁、有菱形），菱形要真能挂键，曲线就得真存在。语义：分辨率 = 这一格画面在画布上
+// 的像素尺寸 ⇒ 求值后折成「相对静态网格的倍率」乘进缩放（见下面的 res_ratio_at），
+// 裁到哪一块、怎么重采样仍按静态网格，不跟着每帧漂。
+// 顺序与 app.h 的 Field 枚举 kFOfsX..kFStripResY 完全一致 ⇒ 下标 = id - kFOfsX，
 // 面板不必再维护一张映射表。
-enum AnimChan : int { kChOfsX = 0, kChOfsY, kChScaleX, kChScaleY, kChRotation, kAnimCount };
+enum AnimChan : int {
+  kChOfsX = 0, kChOfsY, kChScaleX, kChScaleY, kChRotation, kChResX, kChResY, kAnimCount
+};
 
 // 一把变速键。数据形状照 Blender 的 SeqRetimingKey
 // （makesdna/DNA_sequence_types.h:344-352），单位换算见 retiming.h 的注释。
@@ -170,11 +176,21 @@ struct Clip {
   // （properties_strip.py:1036-1038）。
   bool flip_x = false, flip_y = false;
   int crop_l = 0, crop_r = 0, crop_t = 0, crop_b = 0;  // 像素
+  // 片段自己的分辨率（不是格式分辨率），0 = 跟源（影片问文件、文本问排版器）。
+  // 这是「这一格画面有多少像素」：画布上按 1:1 摆（clip_base_rect），裁切的单位也是它，
+  // 取景框、预览解码上限、导出的 sw/sh 全读 clip_source_size 那一处 —— 这里只存数，
+  // 不许别处再解释一遍。Blender 的 Source 面板那个 Resolution 是只读的源信息
+  // （properties_strip.py:585-596 的 elem.orig_width/height），本工程把它做成可编辑。
+  // 这两格是「静态网格」：挂了关键帧时（anim 的 kChResX/kChResY）读数与摆放取求值值，
+  // 但裁切单位、重采样网格、解码上限仍按这一对，见 types.h 的 res_ratio_at。
+  int res_w = 0, res_h = 0;
   // 关键帧。Blender 把这些条带的动画挂在 Scene 的 AnimData/Action 上，通道名是
   // "sequence_editor.strips_all[<条带名>].transform.xxx"（animation.cc:38-44 用
   // 同一个前缀做匹配），求值结果每帧写回 Strip 结构体本身（anim_sys.cc:574-597）。
   // 这里按条带存一条曲线，下标 = app.h 里的 Field id - kFOfsX，与面板控件一一对应。
-  // 上面那 5 个标量保持「没被动画覆盖时的值」：曲线为空时读写标量，行为与今天完全一致。
+  // 上面那几格标量（transform 的 5 个浮点 + 分辨率的 2 个整数）保持「没被动画覆盖时的值」：
+  // 曲线为空时读写标量，行为与没有这一层时完全一致；分辨率那两格在清曲线时按整数写回
+  // （见 ops.cpp 的 keyframe_cmd_one）。
   FCurve anim[kAnimCount];
   std::wstring label;
   // 连接组，对应 Strip::connections（DNA_sequence_types.h:426-427，每项是 StripConnection
@@ -287,10 +303,25 @@ inline XformAt xform_at(const Clip &c, const OutputFormat &f, double t) {
       c.anim[kChScaleY].empty() && c.anim[kChRotation].empty())
     return x;  // 没有动画 ⇒ 与标量完全一致（Blender 里就是没挂 action 的条带）
   const double fr = double(f.t_to_frame(t));  // keyframe 的 x 轴 = 绝对时间线帧号
-  double *dst[kAnimCount] = {&x.ofs_x, &x.ofs_y, &x.scale_x, &x.scale_y, &x.rotation};
-  for (int i = 0; i < kAnimCount; i++)
+  // 只求前 5 条（transform）。分辨率那两条不进 xform_at：它们折成倍率乘进缩放，落在
+  // res_ratio_at 里由摆放那一侧乘上去 —— 这里顺手折会让「拖动把手 → 回写 scale」把倍率
+  // 写进标量，下一次拖动就该翻倍了。
+  double *dst[kChResX] = {&x.ofs_x, &x.ofs_y, &x.scale_x, &x.scale_y, &x.rotation};
+  for (int i = 0; i < kChResX; i++)
     if (!c.anim[i].empty()) *dst[i] = c.anim[i].eval(fr);
   return x;
+}
+
+// 片段分辨率那两条曲线在某一帧的「大小倍率」（相对 clip_size 的静态网格）。分辨率行自己
+// 读的是像素数（prop_value），但画布摆放、取景框的四角、导出的 pos_w/h 要的是倍数：
+// 同一件事只在这里算一次。裁切与重采样仍按静态网格 —— 分辨率曲线改变的是这一格画面在
+// 画布上占多少像素，不是「裁到源里的哪一块」，所以不折进 clip_screen_quad 的 uv。
+inline void res_ratio_at(const Clip &c, int base_w, int base_h, double fr, double *rx,
+                         double *ry) {
+  *rx = 1.0;
+  *ry = 1.0;
+  if (base_w > 0 && !c.anim[kChResX].empty()) *rx = c.anim[kChResX].eval(fr) / double(base_w);
+  if (base_h > 0 && !c.anim[kChResY].empty()) *ry = c.anim[kChResY].eval(fr) / double(base_h);
 }
 
 // Blender 的“缩放 %”真的改变输出尺寸：rectx = roundf(render_scale * scene->r.xsch)

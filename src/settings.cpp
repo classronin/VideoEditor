@@ -202,10 +202,14 @@ void settings_load(App &a) {
       if (i0 >= 0) m.bitrate = i0;
     } else if (sscanf(raw, "no_audio %d", &i0) == 1) {
       m.no_audio = i0 != 0;
-    } else if (sscanf(raw, "lock %d %d", &i0, &i1) == 2) {
-      // XY 成对锁：位置、缩放各一位。出厂默认都是锁着，所以只有显式写了 0 才解锁。
+    } else if (strncmp(raw, "lock ", 5) == 0) {
+      // XY 成对锁：位置、缩放、分辨率各一位。出厂默认都是锁着，所以只有显式写了 0 才解锁。
+      // 分辨率那位是后加的：老清单只有两个数，读不到第三个数就不动它（保持默认的锁）。
+      const int nf = sscanf(raw, "lock %d %d %d", &i0, &i1, &i2);
+      if (nf < 2) continue;  // 读坏当没有这一行
       a.lock_pos = i0 != 0;
       a.lock_scale = i1 != 0;
+      if (nf >= 3) a.lock_res = i2 != 0;
     } else if (sscanf(raw, "layout %d %d %d %d", &i0, &i1, &i2, &i3) >= 3) {  // 左侧面板折叠 + 两条分隔条 + 面板在哪一边。
       // 存的是像素，读回来仍由 layout() 夹到合法区间，所以这里只挡「明显读坏了」（<=0）。
       // 第 4 个字段是后加的：老清单只有 3 个数，i3 保持 0 = 面板放左（出厂默认）。
@@ -291,8 +295,8 @@ void settings_save(App &a) {
   fprintf(f, "no_audio %d\n", m.no_audio ? 1 : 0);
   // 磁盘代理池的三位参数不再进设置文件：界面里没有它的开关和档位（那四行已删），
   // 一条只有代码能读的持久项等于一个悄悄生效的后门。旧文件里的 disk_proxy 行会被忽略。
-  // XY 成对锁（位置、缩放各一位）：这是「怎么编辑」的偏好，跟条带数据无关，所以进默认清单。
-  fprintf(f, "lock %d %d\n", int(a.lock_pos), int(a.lock_scale));
+  // XY 成对锁（位置、缩放、分辨率各一位）：这是「怎么编辑」的偏好，跟条带数据无关，所以进默认清单。
+  fprintf(f, "lock %d %d %d\n", int(a.lock_pos), int(a.lock_scale), int(a.lock_res));
   fprintf(f, "grid %d\n", int(a.preview_grid));  // 顶栏「网络」：预览画幅上的等分网格
   // 面板折叠状态 + 两条分隔条拖出来的像素宽度（竖的是属性面板宽，横的是时间线区高）+
   // 面板在哪一边（0=左，1=右）。

@@ -12,7 +12,11 @@
 namespace app {
 void trace(const std::wstring &s);
 double now_seconds();
+// 片段的像素网格（Clip::res_w/h，0 = 跟源）。预览与导出必须读同一句，声明在这里，
+// 定义在 ops.cpp —— export.cpp 拿不到 app.h，所以只借这一个名字。
+void clip_size(const Clip &c, int fmt_width, int *w, int *h);
 }
+using app::clip_size;
 using app::now_seconds;
 using app::trace;
 
@@ -390,6 +394,18 @@ bool build_export(const Project &p, const std::wstring &out_path, ExportCommand 
     const double sfps = text ? fps : c.info->src_fps();
     const double src_in = text ? 0.0 : c.source_in;
     long long sw = text ? bm->w : c.info->width, sh = text ? bm->h : c.info->height;
+    // 这一条片段自己的像素网格：Clip::res_w/h 写过就用它，0 = 跟源（影片问 probe、文本问
+    // 排版器）。与预览读的是同一句（ops.cpp 的 clip_size）—— 两处各算一遍就会「预览和
+    // 导出不一样大」。nsw/nsh 是文件本身的像素，用来说明下面那一步要不要先重采样。
+    const long long nsw = sw, nsh = sh;
+    {
+      int cw = 0, chh = 0;
+      clip_size(c, p.fmt.width, &cw, &chh);
+      if (cw > 0 && chh > 0) {
+        sw = cw;
+        sh = chh;
+      }
+    }
     long long cl = clampi(c.crop_l, 0, std::max<long long>(0, sw - 16));
     long long cr = clampi(c.crop_r, 0, std::max<long long>(0, sw - 16 - cl));
     long long ct = clampi(c.crop_t, 0, std::max<long long>(0, sh - 16));
@@ -423,6 +439,16 @@ bool build_export(const Project &p, const std::wstring &out_path, ExportCommand 
     std::wstring v = ly.vpad + L"trim=start_frame=" + std::to_wstring(f0) + L":end_frame=" +
                      std::to_wstring(f1) + L",setpts=(PTS-STARTPTS)" +
                      (spd == 1.0 ? std::wstring() : L"/" + fnum(spd));
+    if (sw != nsw || sh != nsh) {
+      // 片段分辨率与源像素不是一回事 ⇒ 先把解出来的帧重采样到片段的像素网格，再往下走
+      // 裁切/摆放：crop 的坐标、pad 的回填、fitW 全按 sw/sh 算，不先对齐就会错位。
+      // 两端都是偶数（面板写入时已收成偶数，见 ops.cpp 的 kFStripResX 那一支）。
+      v += L",scale=" + std::to_wstring(sw) + L":" + std::to_wstring(sh);
+      wchar_t rb[160];
+      swprintf(rb, 160, L"export: 片段 %lld 片段分辨率 %lldx%lld（源 %lldx%lld）→ 先重采样",
+               (long long)c.id, sw, sh, nsw, nsh);
+      trace(rb);
+    }
     if (cl || cr || ct || cb) {
       // Blender 的裁切是「源像素空间的遮罩」（render.cc:458 给出 (left, w-right, bottom,
       // h-top)，imbuf/intern/transform.cc:95 的 should_discard 按源 uv 丢弃）：裁掉的像素
@@ -444,16 +470,18 @@ bool build_export(const Project &p, const std::wstring &out_path, ExportCommand 
     const double u = double(W) / double(std::max(1, p.fmt.width));
     double fitW = sw * u, fitH = sh * u;
 
-    // 逐帧求值：变换的五个通道里任何一条挂了关键帧 ⇒ 把这一段的「缩放 + 摆放」整个交给
+    // 逐帧求值：可动画通道里任何一条挂了关键帧 ⇒ 把这一段的「缩放 + 摆放」整个交给
     // libplacebo。它的 crop_*/pos_* 带 AV_OPT_FLAG_RUNTIME_PARAM（-h filter=libplacebo 里
     // 那一位 T），每收到一个输入帧重新求值一次，而且是浮点 —— 实测 pos_x='n*0.5' 的半个
     // 像素逐帧挪动，而 overlay/crop 会把位置截成整数像素，慢速平移就变成台阶。
     // 旋转走 rotate 的 angle：它同样带 T、每帧重求（实测 angle='n*0.04' 逐帧转到 45.8°）。
     // 但 rotate 的输出尺寸只在 init 算一次，所以逐帧旋转把画布钉成「所有帧里最大的那个外接
     // 框」——内容在里面永远居中，任何角度都不会裁边，多出来的透明边跟着 pos_* 一起缩。
+    // 分辨率那两条曲线也在这张表里：它改的是这一格画面的大小，折成倍率乘进 pos_w/pos_h。
     const bool per_frame = !c.anim[kChOfsX].empty() || !c.anim[kChOfsY].empty() ||
                            !c.anim[kChScaleX].empty() || !c.anim[kChScaleY].empty() ||
-                           !c.anim[kChRotation].empty();
+                           !c.anim[kChRotation].empty() || !c.anim[kChResX].empty() ||
+                           !c.anim[kChResY].empty();
     const bool rot_anim = per_frame && !c.anim[kChRotation].empty();
     // transform.xofs/yofs（DNA_sequence_types.h:267-268）以渲染缓冲像素为单位，
     // y 轴向上为正；ffmpeg 的 y 向下，所以取反。缓冲被“缩放 %”缩小时偏移同比例缩小。
@@ -497,10 +525,14 @@ bool build_export(const Project &p, const std::wstring &out_path, ExportCommand 
       ey.assign(nn, 0.0);
       if (rot_anim) eang.assign(nn, 0.0);
       for (size_t k = 0; k < nn; k++) {
-        const XformAt x = xform_at(c, p.fmt, c.timeline_start +
-                                             ((double(f0) + double(k)) / sfps - src_in) / spd);
-        kxv[k] = x.scale_x > 0 ? x.scale_x : 1.0;
-        kyv[k] = x.scale_y > 0 ? x.scale_y : 1.0;
+        const double tk = c.timeline_start + ((double(f0) + double(k)) / sfps - src_in) / spd;
+        const XformAt x = xform_at(c, p.fmt, tk);
+        // 分辨率曲线：与预览同一处折算（res_ratio_at），倍率乘进这一帧的缩放。
+        // 基数是静态网格 sw/sh —— 上面那道 scale= 已经把内容重采样到它上面了。
+        double rx = 1.0, ry = 1.0;
+        res_ratio_at(c, int(sw), int(sh), double(p.fmt.t_to_frame(tk)), &rx, &ry);
+        kxv[k] = (x.scale_x > 0 ? x.scale_x : 1.0) * rx;
+        kyv[k] = (x.scale_y > 0 ? x.scale_y : 1.0) * ry;
         const double r = x.rotation * 3.14159265358979 / 180.0;
         const double ci = std::cos(r), si = std::sin(r);
         if (rot_anim) eang[k] = r;
