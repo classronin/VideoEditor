@@ -76,9 +76,8 @@ void DividerH::drag(App &a, float fx, float fy) {
   const float body_bot = a.tl_area.y + a.tl_area.h;
   const float avail = body_bot - body_top;
   if (avail <= 1.0f) return;
-  // 底部留白（原标记带的位置）永远占着，所以最小高度也要算上它。
-  const float pad_bot = std::lround(0.6f * btheme::u(1.0f));
-  const float min_tl = channel_h(a) + (a.scrub.h + pad_bot + btheme::pixelsize);
+  // 底部不留白（见 ops.cpp layout），最小高度 = scrub 带 + 追踪道 1 行 + 通道 1 行 + 分界线自己。
+  const float min_tl = channel_h(a) * 2.0f + (a.scrub.h + btheme::pixelsize);
   const float min_vp = 80.0f * btheme::scale;
   const float px = std::clamp(body_bot - fy, min_tl, std::max(min_tl, avail - min_vp));
   if (px != a.tl_px) {
@@ -584,7 +583,13 @@ std::shared_ptr<Gesture> press_left(App &a, float fx, float fy) {
   if (!raw) raw = props_scrollbar_press(a, fx, fy);
   if (!raw) raw = scrollbar_press(a, fx, fy);
   if (!raw) raw = playhead_press(a, fx, fy);
+  // 追踪道是条带区正上方的独立一行（layout 分配），命中优先级排在 lane_press 之前：
+  // 两块矩形不重叠，这一条只是稳妥。
+  if (!raw) raw = tracker_lane_press(a, fx, fy);
   if (!raw) raw = lane_press(a, fx, fy);
+  // 圆圈画在取景框之上（预览里是最后画的一层），命中也要先问它：片段铺满画幅时，
+  // 取景框的「框内」把整个画面都吃掉了，先问框就永远拖不到圆圈。
+  if (!raw) raw = tracker_press(a, fx, fy);
   if (!raw) raw = framing_press(a, fx, fy);
   return claim(raw, fx, fy);
 }

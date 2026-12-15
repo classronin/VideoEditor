@@ -225,6 +225,10 @@ bool split_divider_at(const App &a, float fx, float fy) {
          std::fabs(fy - a.split.y) <= 3.0f * btheme::scale;
 }
 
+// 右侧滚动条自己占的那一列宽：条宽 0.6*widget_unit（和 scroll_trough 的条宽同一个数），
+// layout 把车道右侧让出这一整列，滑块不再叠在条带画面上（需求：滚动条做实体）。
+static float scroll_col_w() { return std::lround(0.6f * btheme::u(1.0f)); }
+
 void layout(App &a) {
   a.dirty = kRegionAll;
   const Metrics m = metrics();
@@ -268,41 +272,47 @@ void layout(App &a) {
   // 可见通道行数不会跟着偷偷变。两条带的尺寸先算：SCRUBBING 顶带 + 通道行（外加分界线
   // 自己那 1px）。
   const float scrub_h = a.show_scrub ? float(m.scrub) : 0.0f;
-  // 底部留白 = sequencer_view.cc:79-92 的 SEQ_get_timeline_region_padding 的下边距。
-  // 没有标记时它就是 V2D_SCROLL_HANDLE_HEIGHT = 0.6*widget_unit（UI_view2d.hh:74）；
-  // 本工程按需求不做标记，所以恒取这一档（有标记时的 34*UI_SCALE_FAC 那支不再存在）。
-  const float pad_bot = std::lround(0.6f * btheme::u(1.0f));
+  // 底部不留白（需求：时间线底部空着一条要去掉）。Blender 的
+  // SEQ_get_timeline_region_padding 下边距那一档（0.6*unit）在这里恒为 0，
+  // 行一直铺到时间线区底边（状态条上缘）。
   // 时间线 area 的默认高度：这是本工程的 UI 分栏默认，不是行高反推出来的。Blender 出厂
   // 工作区里时间线 area 占多大写在出厂 .blend（读不到源码），这里按窗口 body 高的比例给，
   // 和「行高 = 区高 ÷ 8.5」那条对象规则各管一层，互不借用。
   if (a.tl_px <= 0.0f) a.tl_px = std::lround(0.30f * (body_bot - body_top));
-  // 至少塞得下一行：行高在第一次布局时还是 0（那一格在下面现算），所以这一条第一帧不起
-  // 作用，从第二帧起就是活的行高。
-  const float tl_min = scrub_h + channel_h(a) + pad_bot + btheme::pixelsize;
+  // 至少塞得下一行追踪道 + 一行通道：行高在第一次布局时还是 0（那一格在下面现算），
+  // 所以这一条第一帧不起作用，从第二帧起就是活的行高。
+  const float tl_min = scrub_h + channel_h(a) * 2.0f + btheme::pixelsize;
   const float vp_min = 80.0f * btheme::scale;
   float tl_h = std::clamp(a.tl_px, tl_min, std::max(tl_min, body_bot - body_top - vp_min));
   // 同 props_w：分界线落在整数像素上，预览区/时间线区的 1px 边界才不会摊成两根半亮线。
   float split_y = std::lround(std::max(body_top, body_bot - tl_h));
   a.viewport = {main_x, body_top, main_w, split_y - body_top};
   a.split = {0, split_y, w, btheme::pixelsize};
-  // 时间线 area：CHANNELS(左) + SCRUBBING(顶带) + 条带，底边到 area FOOTER 上缘。
+  // 时间线 area：CHANNELS(左) + SCRUBBING(顶带) + 追踪道(1 行) + 通道行 + 滚动条列(右)。
   // 按需求整块满窗口宽：它不再让给左侧面板那一竖条，面板只到预览下缘。
   float body_y = a.split.y + a.split.h;
   float body_h = body_bot - body_y;
-  float rows_h = std::max(btheme::u(1.0f), body_h - scrub_h - pad_bot);
+  float rows_h = std::max(btheme::u(1.0f), body_h - scrub_h);
   a.scrub = {0, body_y, w, scrub_h};
-  // CHANNELS 区域的底边一直到留白下方（通道头左边的那一块底色与留白同为 0x1d1d1d）。
-  a.chan = {0, body_y + scrub_h, m.chan_w, rows_h + pad_bot};
-  a.lanes = {m.chan_w, body_y + scrub_h, w - m.chan_w, rows_h};
+  // 行高（= 1/zoomy）第一次布局时定下。需求：行高 = 字体行高 + 上 2px + 下 2px
+  // （片子条与追踪道共用同一个 ch_px）。定下之后就交给 V2D_KEEPZOOM：resize 与拖分界线
+  // 保持「像素/通道」不变，变的是看得见的通道数（view2d.cc:363-371 的 do_init 之后，:447-467）。
+  // 这一趟只算视图的数：project 的数据一个都不改，改数据的是按键与拖动那一边。
+  if (a.tl.ch_px <= 0.0f && rows_h > 0.0f)
+    a.tl.ch_px = float(a.r2d.text_height(btheme::font_px)) + 4.0f * btheme::scale;
+  const float track_h = std::min(a.tl.ch_px > 0.0f ? a.tl.ch_px : rows_h, rows_h);
+  const float chan_rows_h = std::max(0.0f, rows_h - track_h);
+  const float col_w = scroll_col_w();
+  // CHANNELS 整列（顶格是追踪道的头格，下面是通道行头），一直铺到时间线区底边。
+  a.chan = {0, body_y + scrub_h, m.chan_w, rows_h};
+  // 追踪道：自己的一行，占在条带区正上方（通道行区 a.lanes 之上），不盖任何通道。
+  a.track_lane = {m.chan_w, body_y + scrub_h, std::max(0.0f, w - m.chan_w - col_w), track_h};
+  a.track_chan = {0, body_y + scrub_h, m.chan_w, track_h};
+  // 通道行区：追踪道下面，右边让出滚动条那一列（条带不再钻到滑块底下）。
+  a.lanes = {m.chan_w, body_y + scrub_h + track_h, std::max(0.0f, w - m.chan_w - col_w),
+             chan_rows_h};
   a.tl_area = {0, a.split.y, w, body_bot - a.split.y};
   a.props = {a.props_side ? w - props_w : 0.0f, body_top, props_w, split_y - body_top};
-  // 行高（= 1/zoomy）第一次布局时按对象的初始答案定下：一屏 8.5 个通道
-  // （tot.ymax = 8.5、cur = tot，space_sequencer.cc:177-179）⇒ 条带区高 ÷ 8.5。
-  // 定下之后就交给 V2D_KEEPZOOM：resize 与拖分界线保持「像素/通道」不变，
-  // 变的是看得见的通道数（view2d.cc:363-371 的 do_init 之后，:447-467）。
-  // 这一趟只算视图的数：project 的数据一个都不改，改数据的是按键与拖动那一边。
-  if (a.tl.ch_px <= 0.0f && a.lanes.h > 0.0f)
-    a.tl.ch_px = float(a.lanes.h / kViewDefaultChannels);
   clamp_view_ch(a);
 }
 
@@ -354,8 +364,10 @@ void clamp_view_ch(App &a) {
 Rect scroll_trough(const App &a) {
   const float w = 0.6f * btheme::u(1.0f);
   const float pad = float(int(0.1f * btheme::u(1.0f)));
-  const float top = a.tl_area.y + (a.show_scrub ? float(std::lround(23.0f * btheme::scale)) : 0.0f);
-  const float bot = a.lanes.y + a.lanes.h;  // 原标记带的 0.6*unit 留白正好抵掉 AZONESPOTH
+  // 上下与通道行区对齐（a.lanes）：滚动条只滚通道行，追踪道/标尺带不在它管辖里。
+  const float top = a.lanes.y;
+  const float bot = a.lanes.y + a.lanes.h;
+  // 单独占右侧一列（layout 里 lanes.w 已让出 scroll_col_w()，不和条带画面重叠）。
   // vert.xmax = mask.xmax + 1（区右缘）；vert.xmin = vert.xmax - 条宽；再 vert.xmax -= edge_pad。
   const float right = a.tl_area.x + a.tl_area.w;
   return {right - w, top, w - pad, std::max(0.0f, bot - top)};
@@ -492,14 +504,15 @@ Rect clip_base_rect(const App &a, const Clip &c, const Rect &box) {
   return {box.x + (box.w - w) * 0.5f, box.y + (box.h - h) * 0.5f, w, h};
 }
 
-void clip_size(const Clip &c, int fmt_width, int *w, int *h) {
+void clip_size(const Clip &c, int fmt_width, double local_frame, int *w, int *h) {
   // 文本的「源」就是排版器现排出来的那张位图，它的像素就是输出像素
   // （Blender 的 text_size 同样以渲染缓冲像素计，text_effect_line_size_get :797-807）。
   // 画布宽只因为方框边距是它的比例才参与，所以传格式面板的宽。
   // 文本没有片段分辨率这一档：Blender 的文本条带整组只有内容/字号/行距/边距
   // （properties_strip.py:316-320），没有 Resolution 可抄。
+  // 内容键按局部帧求值（content_at）：不同帧的文字长短不同，画面的「源尺寸」也跟着变。
   if (c.kind == kStripText) {
-    const txt::Bitmap *bm = txt::bitmap(c.text, fmt_width);
+    const txt::Bitmap *bm = txt::bitmap(c.text, c.text.content_at(local_frame), fmt_width);
     *w = bm ? bm->w : 0;
     *h = bm ? bm->h : 0;
     return;
@@ -510,8 +523,13 @@ void clip_size(const Clip &c, int fmt_width, int *w, int *h) {
   *h = c.res_h > 0 ? c.res_h : sh;
 }
 
+// 条带在时间线帧 frame 下的局部帧（0 = 条带左缘）：文本内容键唯一的求值坐标。
+double clip_local_frame(const App &a, const Clip &c, int64_t timeline_frame) {
+  return double(timeline_frame - a.t_to_frame(c.timeline_start));
+}
+
 void clip_source_size(const App &a, const Clip &c, int *w, int *h) {
-  clip_size(c, a.project.fmt.width, w, h);
+  clip_size(c, a.project.fmt.width, clip_local_frame(a, c, a.cur_frame()), w, h);
 }
 
 // 1 输出像素在屏幕上占多少像素，横竖各一个：横 = 画幅屏幕宽 ÷ 格式面板的宽，
@@ -693,6 +711,318 @@ void FramingDrag::up(App &a) {
   trace(t);
 }
 
+// ================================================================ 追踪（需求自造）
+//
+// 规格只写在项目根的 追踪设计.md 一处。这里只写它要求的三件事：
+//   1. 编号与颜色（界面上的 A/B/AA、圆圈描边色）；
+//   2. 几何（圆圈中心/半径、时间线上那条道），画和命中读同一处；
+//   3. 三条数据动作（新建、连接、删除）与一条拖动规则（区间内把位移写进子片段）。
+
+std::wstring tracker_label(int id) {
+  // Excel 列式：0→A、25→Z、26→AA、27→AB…。先取末位再进位，所以不会出现 "A@" 这类空洞。
+  std::wstring s;
+  int n = id < 0 ? 0 : id;
+  for (;;) {
+    s.insert(s.begin(), wchar_t(L'A' + n % 26));
+    if (n < 26) break;
+    n = n / 26 - 1;
+  }
+  return s;
+}
+
+// 固定 8 色轮转。绕开取景框那个绿（theme 的 framing = 0x4da84d）：圆圈和取景框同时出现在
+// 画面上，颜色撞了就等于两条东西分不清谁是谁。
+Color tracker_color(int id) {
+  static const Color pal[8] = {
+      {0xFF, 0xA5, 0x00, 0xFF},  // 橙
+      {0x4D, 0xA8, 0xFF, 0xFF},  // 蓝
+      {0xD9, 0x4D, 0xD9, 0xFF},  // 品红
+      {0xFF, 0x4D, 0x4D, 0xFF},  // 红
+      {0x4D, 0xD9, 0xC0, 0xFF},  // 青
+      {0xFF, 0xD9, 0x4D, 0xFF},  // 黄
+      {0xA6, 0x7C, 0xFF, 0xFF},  // 靛
+      {0xFF, 0x8C, 0x4D, 0xFF},  // 橙红
+  };
+  return pal[(id < 0 ? 0 : id) % 8];
+}
+
+Tracker *find_tracker(App &a, int id) {
+  if (id < 0 || id >= int(a.project.trackers.size())) return nullptr;
+  return &a.project.trackers[size_t(id)];
+}
+
+Tracker *props_tracker(App &a) { return find_tracker(a, a.track_sel); }
+
+bool tracker_active(const App &a, const Tracker &t) {
+  const int64_t f = a.cur_frame();
+  return f >= t.start && f < t.end;
+}
+
+void tracker_pos_at(const App &a, const Tracker &t, int64_t frame, double *x, double *y) {
+  (void)a;
+  *x = t.anim[0].empty() ? t.ofs_x : double(t.anim[0].eval(double(frame)));
+  *y = t.anim[1].empty() ? t.ofs_y : double(t.anim[1].eval(double(frame)));
+}
+
+// 预览里的圆圈：中心 = 画幅中心 + 位移（ofs_y 向上，屏幕向下所以取反），
+// 半径 = 直径/2 × 屏幕缩放。缩放系数与画画面、算取景框共用 output_to_screen。
+void tracker_circle(const App &a, const Tracker &t, const Rect &box, float *cx, float *cy,
+                    float *r) {
+  const ScreenPx sp = output_to_screen(a, box);
+  // 位置按**当前帧**求值：拖过几帧之后，圆圈在中间帧显示的是插值位置，不是最后一次拖的地方。
+  double x = 0, y = 0;
+  tracker_pos_at(a, t, a.cur_frame(), &x, &y);
+  *cx = box.x + box.w * 0.5f + float(x) * sp.x;
+  *cy = box.y + box.h * 0.5f - float(y) * sp.y;
+  // 横竖换算不同（宽高比不是 1 时）：直径按画面那一套的横轴走，圆圈才是正圆。
+  *r = float(t.diam) * 0.5f * sp.x;
+}
+
+// 时间线顶部那条「追踪道」：layout 分配的独立一行（a.track_lane / a.track_chan），
+// 占在条带区正上方，不盖任何通道行 —— 真占位，不是浮层。
+Rect track_lane_rect(const App &a) { return a.track_lane; }
+
+Rect track_lane_chan(const App &a) { return a.track_chan; }
+
+// 新建一条追踪：区间从播放头起 3 秒（与「添加文本」同一个默认长度），圆圈落画面中心，
+// 直径 60（1080p 下的 60 像素，见 追踪设计.md §4.2）。编号取最小空号：删了 A 再建还是 A。
+void add_tracker(App &a) {
+  Tracker t;
+  // 编号取「最小空号」：表永远是紧凑的（删除会把后面的整体前移并重新发号），
+  // 所以最小空号就是表尾 —— 直接 push_back，下标 == id 这条不变量因此永远成立。
+  t.id = int(a.project.trackers.size());
+  t.start = int(a.cur_frame());
+  t.end = t.start + std::max(1, int(std::lround(a.fps() * 3.0)));
+  t.ofs_x = 0.0;
+  t.ofs_y = 0.0;
+  t.diam = 60.0;
+  a.project.trackers.push_back(t);
+  const int id = t.id;
+  a.track_sel = id;
+  undo_push(a, L"添加追踪");
+  a.dirty |= kRLanes | kRChan | kRProps | kRViewport;
+  wchar_t sb[64];
+  swprintf(sb, 64, L"已添加追踪 %ls（区间 %d-%d 帧）", tracker_label(id).c_str(), t.start, t.end);
+  set_status(a, sb);
+}
+
+// 把选中的片段连到 track_id（-1 = 断开）。连接本身不改任何位置数据 —— 与 Blender 的
+// sequencer.connect 不同，这里连的是「谁跟着谁走」，不是选择组。
+void connect_tracker(App &a, int track_id) {
+  if (a.sel.empty()) {
+    set_status(a, L"未选中条带");
+    return;
+  }
+  int n = 0;
+  for (int64_t id : a.sel) {
+    Clip *c = find_clip(a, id);
+    if (!c) continue;
+    if (c->tracker_id == track_id) continue;
+    c->tracker_id = track_id;
+    ++n;
+  }
+  if (!n) return;
+  undo_push(a, track_id < 0 ? L"断开追踪" : L"连接追踪");
+  a.dirty |= kRLanes | kRProps | kRViewport;
+  const std::wstring who = track_id < 0 ? L"断开追踪" : (L"连接到追踪 " + tracker_label(track_id));
+  set_status(a, who + (n > 1 ? L"（" + std::to_wstring(n) + L" 条）" : L""));
+}
+
+// 删除追踪：先把连着它的条带解绑（ofs 已经是最终值 —— 追踪只做增量改写，没有任何
+// 待结算的相对量，所以这里什么都不用补），再摘掉它，最后重新发号。
+void tracker_delete(App &a, int track_id) {
+  Tracker *t = find_tracker(a, track_id);
+  if (!t) return;
+  const std::wstring label = tracker_label(track_id);
+  for (Clip &c : a.project.clips)
+    if (c.tracker_id == track_id) c.tracker_id = -1;
+  // 被删的那条之后的所有追踪往前挪一格，指向它们的片段跟着改号。
+  a.project.trackers.erase(a.project.trackers.begin() + track_id);
+  for (Clip &c : a.project.clips)
+    if (c.tracker_id > track_id) --c.tracker_id;
+  for (size_t i = 0; i < a.project.trackers.size(); ++i) a.project.trackers[i].id = int(i);
+  a.track_sel = a.project.trackers.empty() ? -1 : std::min(a.track_sel, int(a.project.trackers.size()) - 1);
+  undo_push(a, L"删除追踪");
+  a.dirty |= kRLanes | kRChan | kRProps | kRViewport;
+  set_status(a, L"已删除追踪 " + label);
+}
+
+// 圈边的命中宽容度（屏幕像素）：画的是 1.5px 的描边，点的是这条带。
+static float tracker_edge_tol() { return 5.0f * btheme::scale; }
+
+TrackerDrag *tracker_press(App &a, float fx, float fy) {
+  if (!a.viewport.contains(fx, fy)) return nullptr;
+  const Rect box = view_rect(a);
+  if (box.w <= 0.0f || box.h <= 0.0f) return nullptr;
+  // 从后往前问（后建的画在上层）。区间外的圆圈不画也不可点 —— 看不见的东西不该能吃下这一击。
+  for (int i = int(a.project.trackers.size()) - 1; i >= 0; --i) {
+    Tracker &t = a.project.trackers[size_t(i)];
+    if (!tracker_active(a, t)) continue;
+    float cx = 0, cy = 0, r = 0;
+    tracker_circle(a, t, box, &cx, &cy, &r);
+    const float dx = fx - cx, dy = fy - cy;
+    const float d = std::sqrt(dx * dx + dy * dy);
+    const float tol = std::max(tracker_edge_tol(), 3.0f);
+    const bool on_edge = std::fabs(d - r) <= tol && r > 0.0f;
+    if (!on_edge && d > r) continue;  // 圈外、又不在边上：不吃这一击
+    TrackerDrag *g = new TrackerDrag();
+    g->track_id = t.id;
+    // 起点取**当前帧求值**，不是标量：追踪挂了曲线时，标量早就和这一帧的圆圈位置不一样了，
+    // 按标量起算第一次一动就把圆圈甩到光标别处去（framing_press 里同一个坑）。
+    double tx = 0, ty = 0;
+    tracker_pos_at(a, t, a.cur_frame(), &tx, &ty);
+    g->ofs0x = tx;
+    g->ofs0y = ty;
+    g->diam0 = t.diam;
+    g->cxs = cx;
+    g->cys = cy;
+    g->r0 = r;
+    g->by_edge = on_edge;
+    // 「这一趟要不要带着子片段走」在按下那一刻定死：拖到一半播放头跑出区间，不该一半跟着
+    // 一半不跟（那会让子片段的位置取决于鼠标速度）。区间外按下 = 纯移圆圈。
+    g->follow = tracker_active(a, t);
+    if (!g->by_edge && g->follow) {
+      for (const Clip &c : a.project.clips) {
+        if (c.tracker_id != t.id) continue;
+        // 子片段也取当前帧求值（它自己可能已经有位置曲线），不是标量。
+        const XformAt x = xform_at(c, a.project.fmt, a.project.playhead);
+        g->child0.push_back({c.id, {x.ofs_x, x.ofs_y}});
+      }
+    }
+    a.track_sel = t.id;
+    a.dirty |= kRProps;
+    return g;
+  }
+  return nullptr;
+}
+
+void TrackerDrag::drag(App &a, float fx, float fy) {
+  Tracker *t = find_tracker(a, track_id);
+  if (!t) {
+    a.gesture.reset();
+    return;
+  }
+  if (by_edge) {
+    // 直径按「光标到圆心的距离 × 2」算：鼠标走多远圈就多大，和拖取景框角同一个直觉。
+    const float dx = fx - cxs, dy = fy - cys;
+    const float d = std::sqrt(dx * dx + dy * dy);
+    t->diam = std::max(8.0, double(d) * 2.0);
+    a.dirty |= kRViewport | kRProps;
+    return;
+  }
+  const Rect box = view_rect(a);
+  const ScreenPx sp = output_to_screen(a, box);
+  if (sp.x <= 0.0f || sp.y <= 0.0f) return;
+  // 从按下时的快照重算（不累加），所以中途改播放头、改窗口大小都不会攒误差。
+  const double nx = ofs0x + double(fx - grab_x) / double(sp.x);
+  const double ny = ofs0y - double(fy - grab_y) / double(sp.y);
+  const int64_t f = a.cur_frame();
+  // 实时帧：拖动 = 落实，不需要先按小四角。每轴两个键 ——
+  //   起点键：落在条的最左端 tracker.start，值是「拖之前的位置」（曲线空时取标量）。
+  //           曲线已经有键就不再补：那个键就是上一段斜坡的终点，斜坡从它接着走，
+  //           不重写前面那一段。
+  //   终点键：落在当前帧，值是拖到的新位置。
+  // 当前帧之后不管：FCurve 的 hold_endpoints 会把终点值平持到条尾。
+  // 于是 start 之前平持「原位」、start→当前帧是一段坡、之后停在新位 —— 播放看得见移动。
+  auto put = [&](FCurve &fc, int start_frame, double old_scalar, double nv) {
+    if (fc.empty()) fc.set_at(double(start_frame), float(old_scalar));
+    fc.set_at(double(f), float(nv));
+  };
+  put(t->anim[0], t->start, t->ofs_x, nx);
+  put(t->anim[1], t->start, t->ofs_y, ny);
+  // 子片段同一份 Δ、同一对帧：追踪落在哪，它就在哪。
+  // 用户原话：「等于追踪把 A 的位置修改，也帮 A 的锁（那一行的菱形）按下」。
+  const double dxo = nx - ofs0x, dyo = ny - ofs0y;
+  if (follow) {
+    for (const auto &c0 : child0) {
+      Clip *c = find_clip(a, c0.first);
+      if (!c) continue;
+      put(c->anim[kChOfsX], t->start, c->ofs_x, c0.second.first + dxo);
+      put(c->anim[kChOfsY], t->start, c->ofs_y, c0.second.second + dyo);
+    }
+  }
+  a.dirty |= kRViewport | kRProps | kRLanes;
+}
+
+void TrackerDrag::up(App &a) {
+  if (!moved) return;
+  undo_push(a, by_edge ? L"缩放追踪" : L"移动追踪");
+}
+
+// ---- 时间线上那条追踪道 ---------------------------------------------------------
+// 段的像素范围：两端时刻折算与条带同一个 time_x（值 = 帧 / fps）。
+static void tracker_seg_x(const App &a, const Tracker &t, float *x0, float *x1) {
+  *x0 = time_x(a, a.frame_to_t(int64_t(t.start)));
+  *x1 = time_x(a, a.frame_to_t(int64_t(t.end)));
+}
+
+// 落在哪条段上（-1 = 没有）。从后往前问：后建的压在上面。
+static int tracker_seg_at(const App &a, float fx, float fy) {
+  const Rect lane = track_lane_rect(a);
+  if (!lane.contains(fx, fy)) return -1;
+  for (int i = int(a.project.trackers.size()) - 1; i >= 0; --i) {
+    float x0 = 0, x1 = 0;
+    tracker_seg_x(a, a.project.trackers[size_t(i)], &x0, &x1);
+    if (fx >= x0 - 2.0f && fx <= x1 + 2.0f) return i;
+  }
+  return -1;
+}
+
+// 段两端的把手宽度（屏幕像素）：6 是「看得见的一条窄边」，也够点中。
+static float tracker_handle_w() { return 6.0f * btheme::scale; }
+
+TrackerSegDrag *tracker_lane_press(App &a, float fx, float fy) {
+  const Rect lane = track_lane_rect(a);
+  if (!lane.contains(fx, fy)) return nullptr;
+  const int id = tracker_seg_at(a, fx, fy);
+  if (id < 0) return nullptr;
+  Tracker &t = a.project.trackers[size_t(id)];
+  float x0 = 0, x1 = 0;
+  tracker_seg_x(a, t, &x0, &x1);
+  TrackerSegDrag *g = new TrackerSegDrag();
+  g->track_id = id;
+  g->start0 = t.start;
+  g->end0 = t.end;
+  g->t0 = x_time(a, fx);
+  const float hw = tracker_handle_w();
+  if (std::fabs(fx - x0) <= hw) g->mode = 1;       // 左端：改开始帧
+  else if (std::fabs(fx - x1) <= hw) g->mode = 2;  // 右端：改结束帧
+  else g->mode = 0;                                // 段内：整体平移
+  a.track_sel = id;
+  a.dirty |= kRProps;
+  return g;
+}
+
+void TrackerSegDrag::drag(App &a, float fx, float /*fy*/) {
+  Tracker *t = find_tracker(a, track_id);
+  if (!t) {
+    a.gesture.reset();
+    return;
+  }
+  const double cur = x_time(a, fx);
+  const int f = int(std::lround(cur * a.fps()));
+  if (mode == 1) {
+    t->start = std::max(0, f);
+    if (t->end <= t->start) t->end = t->start + 1;
+  } else if (mode == 2) {
+    t->end = std::max(0, f);
+    if (t->end <= t->start) t->start = std::max(0, t->end - 1);
+  } else {
+    // 整段平移：长度不变，两端一起走。起点不许为负（第 0 帧左边没有帧）。
+    const int n = t->end - t->start;
+    const int d = int(std::lround((cur - t0) * a.fps()));
+    int s = std::max(0, start0 + d);
+    t->start = s;
+    t->end = s + n;
+  }
+  a.dirty |= kRLanes | kRProps | kRViewport;
+}
+
+void TrackerSegDrag::up(App &a) {
+  if (!moved) return;
+  undo_push(a, L"调整追踪区间");
+}
+
 void view_zoom_at(App &a, float px, float py, float factor) {
   Rect f = fit_box(a);
   float z1 = a.view_zoom;
@@ -791,6 +1121,53 @@ static bool props_view_wheel(App &a, float fx, float fy, int dir) {
   return true;
 }
 
+// 多行内容文字框的内部滚动（a.edit_scroll）：只有「正在编辑的字符串框、且 line_h > 0」才有。
+// 行数顶出框高时滚轮滚的是框内的字（3 行一格），不是属性面板；不顶出去就交还给面板。
+static const ui::Item *edit_text_item(App &a) {
+  if (!a.edit_id || !is_string_field(a.edit_id)) return nullptr;
+  const ui::Item *it = a.blk.find(a.edit_id);
+  return (it && it->line_h > 0.0f) ? it : nullptr;
+}
+
+bool edit_scroll_wheel(App &a, float fx, float fy, int dir) {
+  const ui::Item *it = edit_text_item(a);
+  if (!it || !it->rect.contains(fx, fy)) return false;
+  const int lines = std::max(1, int(ui::text_lines(a.edit_text).size()));
+  const float over = float(lines) * it->line_h - it->rect.h;
+  if (over <= 0.0f) return false;
+  const float step = it->line_h;  // 一格滚轮滚一行
+  a.edit_scroll = std::clamp(a.edit_scroll - float(dir) * step, 0.0f, over);
+  a.dirty |= kRProps;
+  return true;
+}
+
+// 光标一动/一行字增减之后：把 edit_scroll 夹回合法范围，并把光标所在行滚进可见区。
+void edit_scroll_sync(App &a) {
+  const ui::Item *it = edit_text_item(a);
+  if (!it) {
+    a.edit_scroll = 0.0f;
+    return;
+  }
+  const std::vector<ui::TextLine> lines = ui::text_lines(a.edit_text);
+  const int n = std::max(1, int(lines.size()));
+  const float over = std::max(0.0f, float(n) * it->line_h - it->rect.h);
+  a.edit_scroll = std::clamp(a.edit_scroll, 0.0f, over);
+  if (over <= 0.0f) {
+    a.edit_scroll = 0.0f;
+    return;
+  }
+  int li = n - 1;
+  for (int i = 0; i < int(lines.size()); ++i)
+    if (a.edit_ts.caret <= lines[size_t(i)].end) {
+      li = i;
+      break;
+    }
+  const float top = float(li) * it->line_h, bot = top + it->line_h;
+  if (top < a.edit_scroll) a.edit_scroll = top;
+  if (bot > a.edit_scroll + it->rect.h) a.edit_scroll = bot - it->rect.h;
+  a.edit_scroll = std::clamp(a.edit_scroll, 0.0f, over);
+}
+
 // 一格滚轮。菜单是上一层的 block，它开着就只归它；Alt 那一支改的是工程数据（播放头），
 // 跟地方无关；剩下的三块地方挨个问。
 void wheel_step(App &a, int x, int y, short delta, WORD mods) {
@@ -804,6 +1181,8 @@ void wheel_step(App &a, int x, int y, short delta, WORD mods) {
     a.dirty |= kRViewport | kRLanes | kRScrub;
     return;
   }
+  // 正在编辑且行数顶出框的多行文字框：滚轮先给它滚框里的字。
+  if (edit_scroll_wheel(a, fx, fy, dir)) return;
   if (props_view_wheel(a, fx, fy, dir)) return;
   if (preview_view_wheel(a, fx, fy, dir, mods)) return;
   if (timeline_view_wheel(a, fx, fy, dir, mods)) return;
@@ -1241,6 +1620,20 @@ static bool curves_eq(const FCurve &x, const FCurve &y) {
   return true;
 }
 
+// 文本数据（内容键表 + 样式）也在撤消口径内：改字、加删键、改键帧都得出一步撤消。
+static bool text_eq(const TextVars &x, const TextVars &y) {
+  if (x.keys.size() != y.keys.size()) return false;
+  for (size_t i = 0; i < x.keys.size(); ++i)
+    if (x.keys[i].frame != y.keys[i].frame || x.keys[i].content != y.keys[i].content)
+      return false;
+  return x.family == y.family && x.bold == y.bold && x.italic == y.italic && x.size == y.size &&
+         x.line_spacing == y.line_spacing && x.outline_width == y.outline_width &&
+         x.box_margin == y.box_margin && x.box_roundness == y.box_roundness &&
+         std::memcmp(x.color, y.color, sizeof(x.color)) == 0 &&
+         std::memcmp(x.outline_color, y.outline_color, sizeof(x.outline_color)) == 0 &&
+         std::memcmp(x.box_color, y.box_color, sizeof(x.box_color)) == 0;
+}
+
 static bool clip_eq(const Clip &x, const Clip &y) {
   for (int i = 0; i < kAnimCount; i++)
     if (!curves_eq(x.anim[i], y.anim[i])) return false;
@@ -1252,6 +1645,8 @@ static bool clip_eq(const Clip &x, const Clip &y) {
   // 连接名单也在撤消口径内：connect/disconnect 改的就是它，漏掉这一步这两步会被
   // snap_eq 判成「什么都没改」而不出栈。
   if (x.connections != y.connections) return false;
+  // 追踪连接也在撤消口径内：连/断改的就是这一格，漏掉它这两步会被判成「什么都没改」。
+  if (x.tracker_id != y.tracker_id) return false;
   return x.source_path == y.source_path && x.id == y.id && x.track == y.track &&
          x.timeline_start == y.timeline_start && x.source_in == y.source_in &&
          x.duration == y.duration &&
@@ -1260,7 +1655,8 @@ static bool clip_eq(const Clip &x, const Clip &y) {
          x.scale_y == y.scale_y && x.rotation == y.rotation && x.origin_x == y.origin_x &&
          x.origin_y == y.origin_y && x.flip_x == y.flip_x && x.flip_y == y.flip_y &&
          x.crop_l == y.crop_l && x.crop_r == y.crop_r &&
-         x.crop_t == y.crop_t && x.crop_b == y.crop_b && x.label == y.label;
+         x.crop_t == y.crop_t && x.crop_b == y.crop_b && x.label == y.label &&
+         text_eq(x.text, y.text);
 }
 
 static bool fmt_eq(const OutputFormat &x, const OutputFormat &y) {
@@ -1282,6 +1678,17 @@ static bool snap_eq(const Snapshot &x, const Snapshot &y) {
   }
   for (size_t i = 0; i < x.project.clips.size(); ++i)
     if (!clip_eq(x.project.clips[i], y.project.clips[i])) return false;
+  // 追踪：新建/删除（表长）、移圆圈、改直径、拉区间，全都是数据改动，必须出一步撤消。
+  // 逐条比全字段 —— 漏一格就是「拖了圆圈却撤不回去」。
+  if (x.project.trackers.size() != y.project.trackers.size()) return false;
+  for (size_t i = 0; i < x.project.trackers.size(); ++i) {
+    const Tracker &p = x.project.trackers[i], &q = y.project.trackers[i];
+    if (p.id != q.id || p.ofs_x != q.ofs_x || p.ofs_y != q.ofs_y || p.diam != q.diam ||
+        p.start != q.start || p.end != q.end)
+      return false;
+    // 位置曲线也在撤消口径内：拖圆圈写的是键，漏掉这两条就是「拖了却撤不回去」。
+    if (!curves_eq(p.anim[0], q.anim[0]) || !curves_eq(p.anim[1], q.anim[1])) return false;
+  }
   return x.sel == y.sel && x.selected == y.selected;
 }
 
@@ -1299,6 +1706,10 @@ static void snap_apply(App &a, const Snapshot &s) {
   a.sel = s.sel;
   a.retime_sel = s.retime_sel;
   a.selected = s.selected;
+  // 面板那组演的是 a.track_sel：撤消把追踪表缩回去时它会指到表外，
+  // 夹回最后一条（表空则 -1），否则下一次读 props_tracker 就落到野指针上。
+  if (a.track_sel >= int(a.project.trackers.size()))
+    a.track_sel = int(a.project.trackers.size()) - 1;
   recompute_duration(a);
   layout(a);
   sync_preview(a);
@@ -1428,6 +1839,8 @@ const PropSpec &prop_spec(int id) {
   // 颜色：RGB 按 0..255 给（对象里存的是 0..1 的浮点，读写各折算一次），不透明度按百分数。
   static const PropSpec t_rgb{0, 255, 0, 255, 10, 0, false};
   static const PropSpec t_alpha{0, 100, 0, 100, 10, 0, false};
+  // 追踪直径（需求自造）：整数像素，下限 8（再小就点不着圈边了），上限与格式分辨率同档。
+  static const PropSpec track_diam{8, 4096, 8, 65536, 1, 0, false};
   switch (id) {
     case kFResX: case kFResY: return res;
     case kFResPct: return pct;
@@ -1455,6 +1868,10 @@ const PropSpec &prop_spec(int id) {
     case kFOutlineR: case kFOutlineG: case kFOutlineB:
     case kFBoxR: case kFBoxG: case kFBoxB: return t_rgb;
     case kFGlyphA: case kFOutlineA: case kFBoxA: return t_alpha;
+    // 追踪：位置与片段位移同一档（输出像素、y 向上），区间两端是帧。
+    case kFTrackX: case kFTrackY: return ofs;
+    case kFTrackDiam: return track_diam;
+    case kFTrackStart: case kFTrackEnd: return frame;
     default: return frame;
   }
 }
@@ -1497,6 +1914,33 @@ double prop_value(App &a, int id, Clip *c) {
     case kFFrameStep: return f.frame_step;
     case kFBitrate: return f.bitrate;
     default: break;
+  }
+  // 追踪那五行：读的是 a.track_sel 指着的那条（不是条带）。排在文本与「没有条带」之前 ——
+  // 追踪与有没有选中条带无关，掉到后面就会被当成「没有」返回 0。
+  if (is_track_field(id)) {
+    const Tracker *t = props_tracker(a);
+    if (!t) return 0.0;
+    switch (id) {
+      case kFTrackX:
+      case kFTrackY: {
+        // 读数按**当前帧**求值：面板显示的数必须就是画面上那个圈的中心。
+        double x = 0, y = 0;
+        tracker_pos_at(a, *t, a.cur_frame(), &x, &y);
+        return id == kFTrackX ? x : y;
+      }
+      case kFTrackDiam: return t->diam;
+      case kFTrackStart: return t->start;
+      case kFTrackEnd: return t->end;
+      default: break;
+    }
+    return 0.0;
+  }
+  // 内容键的帧字段（kFTextKeyFrame + i）：读的是 text_target 里第 i 条键的帧。
+  if (is_text_key_frame_field(id)) {
+    TextVars &t = text_target(a, c);
+    if (t.keys.empty()) return 0.0;
+    const int i = std::clamp(text_key_field_index(id), 0, int(t.keys.size()) - 1);
+    return t.keys[size_t(i)].frame;
   }
   // 文本那几格（数值 + 颜色）不挑条带：面板演文本这一种时读的是 text_target，没有文本带
   // 就是 a.text_def。这一问排在「没有条带就返回 0」之前：排在其后就等于两处各自回答一次
@@ -1549,7 +1993,7 @@ double prop_value(App &a, int id, Clip *c) {
     case kFStripResX:
     case kFStripResY: {
       int w = 0, h = 0;
-      clip_size(*c, a.project.fmt.width, &w, &h);
+      clip_size(*c, a.project.fmt.width, clip_local_frame(a, *c, a.cur_frame()), &w, &h);
       return id == kFStripResX ? w : h;
     }
     // 面板按 Blender 的 speed 属性显示百分数，读数走 strip_speed_get（:581-603）：
@@ -1561,6 +2005,8 @@ double prop_value(App &a, int id, Clip *c) {
 }
 
 std::wstring prop_text(App &a, int id, Clip *c) {
+  // 每条内容键自己的文字框：按 id 里的下标读那一条的字。
+  if (is_text_key_box(id)) return text_key_content(a, c, text_key_field_index(id));
   // 内容那一格显示的就是串本身：没有单位、不做数值换算。
   if (is_string_field(id)) return prop_string(a, c);
   const PropSpec &s = prop_spec(id);
@@ -1579,14 +2025,129 @@ std::wstring prop_text(App &a, int id, Clip *c) {
   return t;
 }
 
-std::wstring prop_string(App &a, Clip *c) { return text_target(a, c).content; }
+std::wstring prop_string(App &a, Clip *c) {
+  TextVars &t = text_target(a, c);
+  return t.keys.empty() ? std::wstring() : t.keys.front().content;
+}
 
 // 内容那一行的写入。空串是合法值：排版器读它判「这一帧没有画面」，和 Blender 的
 // early_out_text 同一道门，所以清空 = 字真的没了，不是「什么都没填所以不算」。
 void text_content_set(App &a, const std::wstring &s) {
-  text_target(a, props_clip(a)).content = s;
+  TextVars &t = text_target(a, props_clip(a));
+  t.normalize_keys();
+  t.keys.front().content = s;
   a.dirty |= kRViewport | kRProps;
   sync_preview(a);
+}
+
+// ---------------------------------------------------------------- 文本内容键
+//
+// 一条内容键 = (条带内局部帧, 那段字)。文字不能插值 ⇒ 离散保持（TextVars::content_at）。
+// 这里管键表本身的读写（加/删/改字/改帧）；求值只走 content_at 一处。
+static int key_clamp(const TextVars &t, int index) {
+  if (t.keys.empty()) return -1;
+  return std::clamp(index, 0, int(t.keys.size()) - 1);
+}
+
+std::wstring text_key_content(App &a, Clip *c, int index) {
+  TextVars &t = text_target(a, c);
+  const int i = key_clamp(t, index);
+  return i < 0 ? std::wstring() : t.keys[size_t(i)].content;
+}
+
+void text_key_set_content(App &a, Clip *c, int index, const std::wstring &s) {
+  TextVars &t = text_target(a, c);
+  t.normalize_keys();
+  const int i = key_clamp(t, index);
+  if (i < 0) return;
+  t.keys[size_t(i)].content = s;
+  a.dirty |= kRViewport | kRProps;
+  sync_preview(a);
+}
+
+// + / -：op 0 = 新建一条（复制新帧当前显示的字），op 1 = 删除这一条。
+void text_key_op(App &a, int index, int op) {
+  Clip *c = props_clip(a);
+  TextVars &t = text_target(a, c);
+  t.normalize_keys();
+  const int n = int(t.keys.size());
+  if (op == 2) {
+    // 「关键帧」按钮：这一条的帧值取当前播放头在条带内的局部帧（= 播放头此刻）。
+    // 首键钉在帧 0（首内容独立，没有帧值框也没有关键帧按钮）；无文本带时只提示不改。
+    if (!c || c->kind != kStripText) {
+      set_status(a, L"先选中文本条带");
+      return;
+    }
+    if (index <= 0 || index >= n) {
+      set_status(a, L"首条内容键固定在帧 0");
+      return;
+    }
+    const double local = std::max(0.0, std::round(clip_local_frame(a, *c, a.cur_frame())));
+    text_key_set_frame(a, c, index, local);
+    a.dirty |= kRViewport | kRProps | kRLanes;
+    undo_push(a, L"修改文本内容键");
+    return;
+  }
+  if (op == 1) {
+    // 首条键不可删：它钉在帧 0，删了条带开头就没字了。
+    if (index <= 0 || index >= n) {
+      set_status(a, L"首条内容键（帧 0）不可删除");
+      return;
+    }
+    t.keys.erase(t.keys.begin() + index);
+    t.normalize_keys();
+  } else {
+    // 新键的局部帧：有文本带且播放头落在带内 → 播放头的局部帧；否则（或那一帧已有键）
+    // → 末键帧 + 5 帧。字 = 那一帧正显示的那一份（复制当前内容，改起来不跳字）。
+    double nf = -1.0;
+    if (c && c->kind == kStripText) {
+      const double local = clip_local_frame(a, *c, a.cur_frame());
+      const double total = double(a.t_to_frame(c->duration));
+      if (local >= 0.0 && local <= std::max(0.0, total - 1.0)) nf = std::round(local);
+    }
+    auto has_key = [&](double f) {
+      for (const TextKey &k : t.keys)
+        if (std::fabs(k.frame - f) < 1e-9) return true;
+      return false;
+    };
+    if (nf < 0.0 || has_key(nf)) {
+      double mx = 0.0;  // 键表不排序 ⇒ 末键不是最大帧，扫一遍取最大
+      for (const TextKey &k : t.keys) mx = std::max(mx, k.frame);
+      nf = mx + 5.0;
+    }
+    if (has_key(nf)) {  // 末键 +5 竟也撞上（不该出现）：再往后找一个空帧
+      while (has_key(nf)) nf += 5.0;
+    }
+    if (int(t.keys.size()) >= kTextKeyMax) {
+      set_status(a, L"内容键已达上限");
+      return;
+    }
+    t.keys.push_back(TextKey{nf, t.content_at(nf)});
+    t.normalize_keys();
+  }
+  a.dirty |= kRViewport | kRProps | kRLanes;
+  sync_preview(a);
+  undo_push(a, L"修改文本内容键");
+}
+
+int text_key_set_frame(App &a, Clip *c, int index, double frame) {
+  TextVars &t = text_target(a, c);
+  t.normalize_keys();
+  const int n = int(t.keys.size());
+  if (index <= 0 || index >= n) return index;  // 首键钉在帧 0（改不了）；越界不动
+  const double nf = std::max(1.0, std::round(frame));
+  if (std::fabs(nf - t.keys[size_t(index)].frame) < 1e-9) return index;  // 帧没变：不动
+  // 撞帧：拒绝并提示，不覆盖旧键（覆盖会把那一整条抹掉，像自动按了删）。
+  for (int i = 1; i < n; ++i)
+    if (i != index && std::fabs(t.keys[size_t(i)].frame - nf) < 1e-9) {
+      set_status(a, L"该帧已有内容键");
+      return index;
+    }
+  // 原地改帧：键表不按帧排序（行顺序 = 创建顺序），所以这一条不换下标、别的行不挪位。
+  t.keys[size_t(index)].frame = nf;
+  a.dirty |= kRViewport | kRProps;
+  sync_preview(a);
+  return index;
 }
 
 // 变换的一个通道怎么写：挂了曲线就在当前帧落键，没曲线就写标量。
@@ -1622,7 +2183,7 @@ static double even_px(double v) {
 // 所以按新网格收一次，至少留 2 像素。写分辨率、以及清掉分辨率曲线回落成静态值时都走这一处。
 static void clamp_crop_to_size(App &a, Clip &c) {
   int w = 0, h = 0;
-  clip_size(c, a.project.fmt.width, &w, &h);
+  clip_size(c, a.project.fmt.width, clip_local_frame(a, c, a.cur_frame()), &w, &h);
   if (w > 0) {
     c.crop_l = std::min(c.crop_l, std::max(0, w - 2));
     c.crop_r = std::min(c.crop_r, std::max(0, w - 2 - c.crop_l));
@@ -1691,6 +2252,36 @@ bool prop_apply(App &a, int id, Clip *c, double v, bool pair) {
     case kFBitrate: f.bitrate = int(v); break;
     default: break;
   }
+  // 追踪那五行：写的是 a.track_sel 指着的那条。区间两端互相顶着（开始不能越过结束，
+  // 反之亦然），因为半开区间为空时它永远「不在区间内」，等于一条废数据。
+  if (is_track_field(id)) {
+    Tracker *t = props_tracker(a);
+    if (!t) return false;
+    switch (id) {
+      // 位置两格：已经有曲线 ⇒ 改值 = 在当前帧落键（和片段面板的 xform_write 同一套）；
+      // 没曲线 ⇒ 写标量（静态）。拖动圆圈那条路是另一回事 —— 它无条件落键（见 TrackerDrag::drag）。
+      case kFTrackX:
+      case kFTrackY: {
+        FCurve &fc = t->anim[id == kFTrackX ? 0 : 1];
+        if (!fc.empty()) fc.set_at_if_needed(double(a.cur_frame()), float(v));
+        else if (id == kFTrackX) t->ofs_x = v;
+        else t->ofs_y = v;
+        break;
+      }
+      case kFTrackDiam: t->diam = std::max(8.0, v); break;
+      case kFTrackStart:
+        t->start = int(v);
+        if (t->end <= t->start) t->end = t->start + 1;
+        break;
+      case kFTrackEnd:
+        t->end = int(v);
+        if (t->end <= t->start) t->start = std::max(0, t->end - 1);
+        break;
+      default: return false;
+    }
+    a.dirty |= kRViewport | kRProps | kRLanes;
+    return true;
+  }
   if (id <= kFProjectLast) {  // 格式类属性：画布形状、导出参数、时间线全长全变
     if (trace_fp && (id == kFFrameStart || id == kFFrameEnd || id == kFFrameStep)) {
       wchar_t tb[96];
@@ -1719,6 +2310,12 @@ bool prop_apply(App &a, int id, Clip *c, double v, bool pair) {
     recompute_duration(a);
     a.dirty |= kRViewport | kRProps | kRLanes;
     sync_preview(a);
+    return true;
+  }
+  // 内容键的帧字段：改的是 text_target 第 i 条键的局部帧（首条锁在 0；撞帧拒绝并提示）。
+  // 键表不排序（行顺序 = 创建顺序），改帧原地完成 ⇒ 下标不变，不需要重映射控件 id。
+  if (is_text_key_frame_field(id)) {
+    text_key_set_frame(a, c, text_key_field_index(id), v);
     return true;
   }
   // 文本样式行：落点由 text_target 回答 —— 选中的是文本带就写它自己，否则写 a.text_def
@@ -2307,10 +2904,30 @@ void add_source(App &a, const std::wstring &path, double at, int track) {
 }
 
 void import_paths(App &a, const std::vector<std::wstring> &paths, double at, int track) {
+  // 拖进窗口 / 「打开」里选中的文件先按后缀分流：.ve 是工程，不是素材，走 load_project
+  // （和「打开工程」同一条路）；之前不分流，.ve 被当成媒体喂给 ffprobe，报「导入失败」。
+  // 同一批里只开第一份工程，其余 .ve 跳过；非 .ve 的照旧导入。
+  std::vector<std::wstring> media;
+  media.reserve(paths.size());
+  bool opened = false;
+  for (const std::wstring &p : paths) {
+    if (!is_project_path(p)) {
+      media.push_back(p);
+      continue;
+    }
+    if (opened) continue;
+    opened = true;
+    std::wstring err;
+    if (!load_project(a, p, &err) && !err.empty()) set_status(a, L"打开工程失败：" + err);
+  }
+  if (media.empty()) {
+    a.dirty = kRegionAll;
+    return;
+  }
   // 本次会话第一次打开文件 ⇒ 记住那个目录（纯文本工程导出时的兜底目录；有视频时
   // 导出名跟视频自己的目录走）。只认第一次，关掉窗口就没了，所以也不写进设置文件。
-  if (a.open_dir.empty() && !paths.empty()) {
-    std::wstring p0 = paths.front();
+  if (a.open_dir.empty() && !media.empty()) {
+    std::wstring p0 = media.front();
     // 命令行传进来的路径可以是正斜杠，而 shell 只认反斜杠的那个（SHCreateItemFromParsingName
     // 对 'E:/a/b' 直接给 E_INVALIDARG）⇒ 存之前统一成反斜杠。
     for (auto &ch : p0) if (ch == L'/') ch = L'\\';
@@ -2321,7 +2938,7 @@ void import_paths(App &a, const std::vector<std::wstring> &paths, double at, int
   // 但当前帧本身不动：加完只是 select_active_set 改活动条带，不写 scene->r.cfra
   // （sequencer_add.cc:730-733）。
   const double playhead0 = a.project.playhead;
-  for (const auto &p : paths) {
+  for (const auto &p : media) {
     add_source(a, p, at, track);
     at = -1.0;
     a.project.playhead = project_end(a);
@@ -2440,6 +3057,26 @@ void split_selected(App &a, bool hard) {
         // split 是整条复制连同 retiming_keys 一起带走，SEQ_split.cc 里改的就是 start/len）。
         right.source_in = retiming_move_left_edge(right, off);
         right.duration -= off;
+        // 文本内容键按局部帧切开：左半留 <= 切点的键；右半首键 = 切点那一刻正显示的字
+        // （帧 0），切点之后的键平移到右半自己的坐标。样式两半共用同一份拷贝。
+        if (m->kind == kStripText) {
+          const double cut = double(a.t_to_frame(t) - a.t_to_frame(start));
+          TextVars lt = m->text, rt = right.text;
+          lt.normalize_keys();
+          rt.keys.clear();
+          std::vector<TextKey> lk, rk;
+          for (const TextKey &k : lt.keys)
+            if (k.frame <= cut + 1e-9) lk.push_back(k);
+          rk.push_back(TextKey{0.0, lt.content_at(cut)});
+          for (const TextKey &k : lt.keys)
+            if (k.frame > cut + 1e-9) rk.push_back(TextKey{k.frame - cut, k.content});
+          lt.keys = std::move(lk);
+          rt.keys = std::move(rk);
+          lt.normalize_keys();
+          rt.normalize_keys();
+          m->text = std::move(lt);
+          right.text = std::move(rt);
+        }
         const int64_t rid = a.next_id++;
         right.id = rid;
         right.connections.clear();  // 名单稍后按右半幸存者重建
@@ -3585,9 +4222,15 @@ void set_audio(App &a, bool none) {
 void open_dialog(App &a) {
   IFileOpenDialog *dlg = nullptr;
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg)))) return;
+  // 五档：视频 / 图像 / 音频 / 工程 / 所有文件。图像走同一条 movie 通道（ffmpeg 解一张
+  // 静止画面），所以不需要为它单开一个条带类型；分类只决定列表里先看到什么。
+  // 「工程」这一档选中的 .ve 进 import_paths 后按后缀被分流到 load_project（打开工程）。
   COMDLG_FILTERSPEC filters[] = {{L"视频", L"*.mp4;*.mkv;*.mov;*.avi;*.webm;*.m4v;*.mts;*.wmv;*.flv"},
+                                 {L"图像", L"*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff"},
+                                 {L"音频", L"*.mp3;*.wav;*.aac;*.flac;*.ogg;*.m4a"},
+                                 {L"工程", L"*.ve"},
                                  {L"所有文件", L"*.*"}};
-  dlg->SetFileTypes(2, filters);
+  dlg->SetFileTypes(5, filters);
   dlg->SetOptions(FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT);
   if (SUCCEEDED(dlg->Show(a.hwnd))) {
     IShellItemArray *items = nullptr;
@@ -3609,6 +4252,29 @@ void open_dialog(App &a) {
       items->Release();
     }
     import_paths(a, paths);
+  }
+  dlg->Release();
+}
+
+// 「打开工程」：只认 .ve。和 open_dialog 分开是因为两者要做的事不一样 —— 素材是往工程里
+// 追加条带，工程是把整个工程换掉（load_project 内部先读进临时对象，坏了就不换）。
+void open_project_dialog(App &a) {
+  IFileOpenDialog *dlg = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg)))) return;
+  COMDLG_FILTERSPEC filters[] = {{L"工程", L"*.ve"}, {L"所有文件", L"*.*"}};
+  dlg->SetFileTypes(2, filters);
+  dlg->SetOptions(FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+  if (SUCCEEDED(dlg->Show(a.hwnd))) {
+    IShellItem *item = nullptr;
+    if (SUCCEEDED(dlg->GetResult(&item))) {
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        std::wstring err;
+        if (!load_project(a, path, &err) && !err.empty()) set_status(a, L"打开工程失败：" + err);
+        CoTaskMemFree(path);
+      }
+      item->Release();
+    }
   }
   dlg->Release();
 }
@@ -3705,6 +4371,44 @@ static std::wstring export_target_path(const App &a) {
 // 导出入口：名字自动排（见 export_target_path），不再弹保存框。编号永远落在当前不存在的
 // 号上 ⇒ 不会覆盖任何已有文件，覆盖确认自然也不需要。
 void export_now(App &a) { start_export(a, export_target_path(a)); }
+
+// 工程存档的落点：命名和导出同一套规矩，只是后缀换成 .ve。
+//   源名不带编号槽：先试 base.ve，被占了才从 -VE1 起（第一次存就是 vid.ve）。
+//   源名带槽（vid-VE1.mp4）：从槽起往上数 ⇒ vid-VE1.ve、vid-VE2.ve，不会叠成 -VE1-VE1。
+// 剥槽仍走 split_ve_slot —— 与导出同一个函数，两处不许各写一遍。
+// 没有视频（只排了文本）才退回 open_dir（本次会话第一次打开文件的目录），再退回当前目录。
+std::wstring project_target_path(const App &a) {
+  const Clip *first = nullptr;
+  for (const Clip &c : a.project.clips) {
+    if (c.kind == kStripMovie && !c.source_path.empty()) {
+      first = &c;
+      break;
+    }
+  }
+  std::wstring dir, stem;
+  if (first) split_file_path(first->source_path, &dir, &stem, nullptr);
+  if (dir.empty()) dir = a.open_dir;
+  if (dir.empty()) {
+    wchar_t cwd[MAX_PATH];
+    const DWORD n = GetCurrentDirectoryW(MAX_PATH, cwd);
+    if (n > 0 && n < MAX_PATH) dir.assign(cwd, n);
+  }
+  long long slot = 0;
+  std::wstring base;
+  split_ve_slot(stem, &base, &slot);
+  if (base.empty()) base = L"未命名";
+  std::wstring prefix = dir;
+  if (!prefix.empty() && prefix.back() != L'\\' && prefix.back() != L'/') prefix += L'\\';
+  prefix += base;
+  if (slot == 0) {
+    const std::wstring plain = prefix + L".ve";
+    if (GetFileAttributesW(plain.c_str()) == INVALID_FILE_ATTRIBUTES) return plain;
+  }
+  for (long long n = slot > 0 ? slot : 1;; ++n) {
+    const std::wstring path = prefix + L"-VE" + std::to_wstring(n) + L".ve";
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return path;
+  }
+}
 
 // ---------------------------------------------------------------- 窗口命令
 //
@@ -3844,9 +4548,18 @@ void commit_edit(App &a, bool apply) {
   a.edit_text.clear();
   a.edit_ts = {};
   a.edit_anchor = -1;
+  a.edit_scroll = 0.0f;  // 多行框的内部滚动量只属于这一次编辑
+  a.edit_sb_drag = false;
+  a.edit_sb_y = 0.0f;
+  // 输入态结束：输入框自己的撤消栈到此为止（之后的撤消归工程级 undo_push）。
+  a.edit_undo.clear();
+  a.edit_redo.clear();
+  a.edit_coalesce = false;
   // 空串对数值框 = 「什么都没填」，等于放弃；对内容框它是一个合法值（清空就是让字消失）。
   if (apply && (is_string_field(id) || !text.empty())) {
-    if (is_string_field(id))
+    if (is_text_key_box(id))
+      text_key_set_content(a, props_clip(a), text_key_field_index(id), text);
+    else if (is_string_field(id))
       text_content_set(a, text);
     else
       prop_apply(a, id, props_clip(a), wcstod(text.c_str(), nullptr));
@@ -3863,6 +4576,9 @@ void commit_rename(App &a, bool apply) {
   a.rename_text.clear();
   a.edit_ts = {};
   a.edit_anchor = -1;
+  a.edit_undo.clear();
+  a.edit_redo.clear();
+  a.edit_coalesce = false;
   if (apply && t >= 0 && !text.empty()) channel_slot(a, t).name = text;
   a.dirty |= kRChan | kRLanes;
   undo_push(a, L"重命名通道");
@@ -4079,9 +4795,28 @@ static void pick_text_family(App &a, int index) {
 
 void run_cmd(App &a, int cmd) {
   double fd = a.frame_dur();
+  // 追踪二级菜单的每一项 = 基数 + 追踪下标，条目数由当时的追踪表决定，所以不写进 switch。
+  if (cmd >= kCmdTrackerFirst) {
+    connect_tracker(a, cmd - kCmdTrackerFirst);
+    return;
+  }
   switch (cmd) {
     case kCmdImport: open_dialog(a); break;
+    case kCmdFileOpenProject: open_project_dialog(a); break;
     case kCmdExport: export_now(a); break;
+    // 保存：第一次弹系统的保存框（默认 exe 同级、未命名.vse），之后 Ctrl+S 直接回写同一个文件。
+    // 三条结果分开说 —— 成功 / 取消 / 写不进去，后两条不该被念成「已保存」。
+    case kCmdFileSave: {
+      std::wstring err;
+      if (save_project(a, std::wstring(), &err))
+        set_status(a, L"已保存：" + a.project_path);
+      else if (!err.empty())
+        set_status(a, err);
+      else
+        set_status(a, L"保存失败");
+      a.dirty |= kRStatus;
+      break;
+    }
     case kCmdSettingsReset: settings_reset(a); break;
     case kCmdFFmpegCheck: {
       std::wstring from;
@@ -4151,6 +4886,10 @@ void run_cmd(App &a, int cmd) {
     case kCmdRippleDelete: delete_selected(a, true); break;
     case kCmdDuplicate: duplicate_selected(a); break;
     case kCmdAddText: add_text(a); break;
+    // 追踪（需求自造，见 追踪设计.md）：新建一条 / 断开当前条带的追踪 / 删掉选中的追踪。
+    case kCmdAddTracker: add_tracker(a); break;
+    case kCmdTrackerDetach: connect_tracker(a, -1); break;
+    case kCmdTrackerDelete: tracker_delete(a, a.track_sel); break;
     case kCmdConnect: connect_selected(a); break;
     case kCmdDisconnect: disconnect_selected(a); break;
     case kCmdMute: mute_selected(a, true); break;
@@ -4376,6 +5115,11 @@ void run_cmd(App &a, int cmd) {
 const wchar_t *cmd_keys(int cmd) {
   switch (cmd) {
     case kCmdImport: return L"Ctrl O";
+    // 保存工程：Windows 的 Ctrl+S 是「保存」，Blender 的 wm.save_as_mainfile 也是 Ctrl+Shift+S
+    // / Ctrl+S 这一对；这里只做「保存」（存回当前路径），不另开「另存为」。
+    case kCmdFileSave: return L"Ctrl S";
+    // 打开工程：Ctrl+Shift+O，与 Ctrl+O（打开素材）成对，且不会误触。
+    case kCmdFileOpenProject: return L"Ctrl Shift O";
     case kCmdSpeedSet: return L"R";  // km_sequencer:3294 的纯 R
     case kCmdRetimingMenu: return L"I";  // km_sequencer:3293 的 I = SEQUENCER_MT_retiming
     case kCmdRetimingShow: return L"Ctrl R";  // km_sequencer:3295 的 Ctrl+R
@@ -4464,7 +5208,9 @@ const wchar_t *cmd_keys(int cmd) {
 
 const wchar_t *cmd_name(int cmd) {
   switch (cmd) {
-    case kCmdImport: return L"添加影片剪辑…";
+    case kCmdImport: return L"打开";
+    case kCmdFileOpenProject: return L"打开工程";
+    case kCmdFileSave: return L"保存工程";
     case kCmdExport: return L"导出影片";  // 不再弹保存框：名字自动排，见 export_target_path
     case kCmdQuit: return L"退出";
     case kCmdSpeedSet: return L"设置速度";
@@ -4639,10 +5385,14 @@ void build_menus(App &a) {
   // 条带形态（本工程还没有），所以只挂第一条。
   m[kMRetiming] = {{need_retiming(it(L"添加关键帧", kCmdRetimingKeyAdd))}};
 
-  // ---- 顶栏「默认」--------------------------------------------------------------
-  // 保存不用点：关闭 exe 时整份落盘（main.cpp 的 WM_DESTROY 调 settings_save）。这里只留
-  // 恢复 = 删掉设置文件，下次启动才回到出厂默认，本次会话不受影响。
-  m[kMDefault] = {it(L"恢复启动默认", kCmdSettingsReset)};
+  // ---- 顶栏「文件」--------------------------------------------------------------
+  // 保存 = 把工程的条带/追踪/格式写成 .vse（save.cpp）；不点它也不会丢数据 ——
+  // 关闭 exe 时启动默认（面板位置、锁的状态）仍照旧自动落盘（main.cpp 的 WM_DESTROY）。
+  // 恢复启动默认 = 删掉设置文件，下次启动才回到出厂默认，本次会话不受影响。
+  m[kMDefault] = {it(L"打开", kCmdImport),
+                  it(L"打开工程", kCmdFileOpenProject), sep(),
+                  it(L"保存工程", kCmdFileSave), sep(),
+                  it(L"恢复启动默认", kCmdSettingsReset)};
 
   // ---- 顶栏「下载」--------------------------------------------------------------
   // 检测 = 只报现状（PATH 优先，其次主程序同目录，两处都要 ffmpeg.exe 和 ffprobe.exe 齐）；
@@ -4663,17 +5413,42 @@ void build_menus(App &a) {
   m[kMGrid] = {{it(a.preview_grid ? L"关闭网格" : L"开启网格", kCmdToggleGrid)}};
 
 
+  // ---- 追踪（需求自造，见 追踪设计.md）--------------------------------------------
+  // 二级菜单「连接追踪 ▸」：列全部追踪，勾 = 当前活动条带连的那条；最后一条是断开。
+  // 一条追踪都没有时给一格灰的「还没有追踪」，菜单不至于空着（空菜单点不开也看不出原因）。
+  {
+    std::vector<ui::Entry> rows;
+    for (size_t i = 0; i < a.project.trackers.size(); ++i) {
+      const std::wstring name = L"连接到 " + tracker_label(int(i));
+      ui::Entry e = it(name.c_str(), kCmdTrackerFirst + int(i));
+      e.selected = act && act->tracker_id == int(i);
+      rows.push_back(std::move(e));
+    }
+    if (rows.empty()) rows.push_back(disabled(it(L"还没有追踪", 0)));
+    rows.push_back(sep());
+    rows.push_back(need_strip(it(L"断开追踪", kCmdTrackerDetach)));
+    m[kMTrackerConnect] = std::move(rows);
+  }
+  // 追踪段右键：只有一条（删除）。这条菜单不是给条带用的，所以不挂 need_strip。
+  m[kMTrackSeg] = {{it(L"删除追踪", kCmdTrackerDelete)}};
+
   // ---- 右键上下文菜单 ---------------------------------------------------------------
   // 按需求只留这四条（其余条目已从菜单里撤下，算子本身和快捷键都还在：切分 X 之外的
   // Split、复制、连接/断开、删除、锁定/静音等仍由键盘和面板走）。
   // 「添加文本」不在那条口径里：它是新建，不是对选中条带动手，所以不受 need_strip 管，
   // 时间线空着也按得动。Blender 把它放在「添加」菜单（Add > Text Strip），需求要它出现在
   // 条带区右键，就挂在这里 —— 右键落在哪都开这一个菜单，落点不是条带时也能建新条带。
+  // 「连接追踪」是二级菜单：条目由当时的追踪表现算（见上面 kMTrackerConnect）。
   m[kMContext] = {{it(L"添加文本", kCmdAddText), sep(),
                    need_strip(it(L"切分", kCmdSplit)),
                    need_strip(it(L"复制条带", kCmdDuplicate)), sep(),
                    need_strip(it(L"连接条带", kCmdConnect)),
-                   need_strip(it(L"断开条带", kCmdDisconnect))}};
+                   need_strip(it(L"断开条带", kCmdDisconnect)), sep(),
+                   need_strip(it(L"连接追踪", 0, kMTrackerConnect))}};
+
+  // 预览区右键：与时间线右键分开（落点不同）。「添加追踪」在时间条上没有落点语义 ——
+  // 追踪不住在通道里，它有自己的道，所以这一条只出现在画面这一侧。
+  m[kMContextViewport] = {{it(L"添加文本", kCmdAddText), it(L"添加追踪", kCmdAddTracker)}};
 
   // ---- 属性行右键的关键帧条目（interface_context_menu.cc:639-719）----------------
   // 哪几项出现完全由按钮的动画状态决定：
@@ -4759,7 +5534,41 @@ void on_rbutton_down(App &a, float fx, float fy) {
     open_menu(a, kMPropKey, fx, fy);
     return;
   }
-  // 最后一格归时间线：SEQUENCER_MT_context_menu。
+  // 最后一格归时间线：SEQUENCER_MT_context_menu。落到别处（预览区）时是另一个菜单 ——
+// 「添加追踪」在时间条上没有落点语义，所以两边的条目不一样，不能共用一个菜单。
+  if (a.viewport.contains(fx, fy)) {
+    // 右键落在圆圈上：先把它选成活动追踪（面板跟着换），菜单仍是画面那一套。
+    const Rect box = view_rect(a);
+    if (box.w > 0.0f && box.h > 0.0f) {
+      for (int i = int(a.project.trackers.size()) - 1; i >= 0; --i) {
+        Tracker &t = a.project.trackers[size_t(i)];
+        if (!tracker_active(a, t)) continue;
+        float cx = 0, cy = 0, r = 0;
+        tracker_circle(a, t, box, &cx, &cy, &r);
+        const float dx = fx - cx, dy = fy - cy;
+        if (std::sqrt(dx * dx + dy * dy) <= r) {
+          a.track_sel = t.id;
+          a.dirty |= kRProps;
+          break;
+        }
+      }
+    }
+    open_menu(a, kMContextViewport, fx, fy);
+    return;
+  }
+  // 追踪道（自己独立的一行，不在 a.lanes 里）：右键落在某一段上 = 选中它 + 那一段自己的菜单
+  // （删除）；落在空白处 = 画面右键那套菜单（「添加追踪」在这里也有落点）。其余归时间线菜单。
+  if (track_lane_rect(a).contains(fx, fy)) {
+    const int tid = tracker_seg_at(a, fx, fy);
+    if (tid >= 0) {
+      a.track_sel = tid;
+      a.dirty |= kRProps;
+      open_menu(a, kMTrackSeg, fx, fy);
+      return;
+    }
+    open_menu(a, kMContextViewport, fx, fy);
+    return;
+  }
   open_menu(a, kMContext, fx, fy);
 }
 

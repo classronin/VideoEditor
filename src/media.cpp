@@ -1,4 +1,5 @@
 #include "media.h"
+#include "db.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -563,7 +564,62 @@ VideoInfo *MediaCache::open(const std::wstring &path, std::wstring *err) {
     if (it != map_.end()) return it->second.get();
   }
   auto vi = std::make_unique<VideoInfo>();
-  if (!Ffmpeg::probe(path, vi.get(), err)) return nullptr;
+  // 先问 SQLite 的 media 表（path + size + mtime 三门对上才算同一条素材）：命中就直接
+  // 拼出 VideoInfo，跳过 ffprobe 子进程（打开工程/导入里最贵的一步）。表只是缓存 ——
+  // 库没开、老表结构、读不到、文件换过都退回 ffprobe，并把探到的结果写回表里。
+  // 只从主线程进这里（add_source / load_project），SQLITE_THREADSAFE=0 允许。
+  long long fsize = 0, fmtime = 0;
+  bool have_attr = false;
+  {
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) {
+      fsize = (static_cast<long long>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+      fmtime = (static_cast<long long>(fa.ftLastWriteTime.dwHighDateTime) << 32) |
+               fa.ftLastWriteTime.dwLowDateTime;
+      have_attr = true;
+    }
+  }
+  db::MediaRow row;
+  bool hit = false;
+  if (have_attr) hit = db::media_get(path, fsize, fmtime, &row);
+  if (hit) {
+    vi->path = path;
+    vi->codec = row.codec;
+    vi->width = row.width;
+    vi->height = row.height;
+    vi->sar_num = row.sar_num > 0 ? row.sar_num : 1;
+    vi->sar_den = row.sar_den > 0 ? row.sar_den : 1;
+    vi->frame_rate = Frac{row.fps_num, row.fps_den};
+    vi->cfr = row.cfr != 0;
+    vi->frame_count = row.frame_count;
+    vi->duration = row.duration;
+    vi->start_time = row.start_time;
+    vi->has_audio = row.has_audio != 0;
+    vi->audio_rate = row.audio_rate > 0 ? row.audio_rate : 48000;
+    vi->audio_channels = row.audio_channels > 0 ? row.audio_channels : 2;
+    vi->audio_start_time = row.audio_start_time;
+  } else {
+    if (!Ffmpeg::probe(path, vi.get(), err)) return nullptr;
+    if (have_attr) {
+      db::MediaRow w;
+      w.width = vi->width;
+      w.height = vi->height;
+      w.sar_num = vi->sar_num;
+      w.sar_den = vi->sar_den;
+      w.fps_num = vi->frame_rate.num;
+      w.fps_den = vi->frame_rate.den;
+      w.cfr = vi->cfr ? 1 : 0;
+      w.frame_count = vi->frame_count;
+      w.duration = vi->duration;
+      w.start_time = vi->start_time;
+      w.has_audio = vi->has_audio ? 1 : 0;
+      w.audio_rate = vi->audio_rate;
+      w.audio_channels = vi->audio_channels;
+      w.audio_start_time = vi->audio_start_time;
+      w.codec = vi->codec;
+      db::media_put(path, fsize, fmtime, w);
+    }
+  }
   std::lock_guard<std::mutex> lk(mu_);
   auto inserted = map_.emplace(path, std::move(vi));
   return inserted.first->second.get();

@@ -62,37 +62,9 @@ std::wstring wide_of(const std::string &s) {
   return w;
 }
 
-// 内容里的换行在文件里必须还是一个字符：'\n' 写成反斜杠 + n，反斜杠自己写成两条。
-std::string escape_of(const std::string &s) {
-  std::string out;
-  out.reserve(s.size() + 8);
-  for (char ch : s) {
-    if (ch == '\\')
-      out += "\\\\";
-    else if (ch == '\n')
-      out += "\\n";
-    else
-      out += ch;
-  }
-  return out;
-}
-
-std::string unescape_of(const std::string &s) {
-  std::string out;
-  out.reserve(s.size());
-  for (size_t i = 0; i < s.size(); i++) {
-    if (s[i] != '\\' || i + 1 == s.size()) {
-      out += s[i];
-      continue;
-    }
-    const char n = s[++i];
-    out += n == 'n' ? '\n' : n;
-  }
-  return out;
-}
-
-// 文本参数三行：两串带转义的文字 + 一行开关与数（样式、字号行距、三个相对量、三层色）。
-// 这一份就是面板演文本时那一组读写的东西（ops.cpp 的 text_target），不是另一份副本。
+// 文本参数两行：一行开关与数（样式、字号行距、三个相对量、三层色）+ 字体家族。
+// 内容（内容键表 / 那串字）按需求不进启动默认：关掉 exe 不保存文本的内容，下次新建文本
+// 永远从出厂那一条键（帧 0「文本」）起；内容只活在工程 .ve 里。
 std::string text_lines(const TextVars &t) {
   char buf[512];
   snprintf(buf, sizeof buf,
@@ -102,8 +74,7 @@ std::string text_lines(const TextVars &t) {
            t.box_roundness, t.color[0], t.color[1], t.color[2], t.color[3], t.outline_color[0],
            t.outline_color[1], t.outline_color[2], t.outline_color[3], t.box_color[0],
            t.box_color[1], t.box_color[2], t.box_color[3]);
-  return std::string(buf) + "text_family " + utf8_of(t.family) + "\n" + "text_content " +
-         escape_of(utf8_of(t.content)) + "\n";
+  return std::string(buf) + "text_family " + utf8_of(t.family) + "\n";
 }
 
 // 只有显式读到的行才覆盖：一份只写了 text 没有 text_content 的清单，不该被当成「内容清空」。
@@ -130,14 +101,54 @@ bool text_row(const std::string &line, TextVars &t) {
 }
 }  // namespace
 
+std::wstring data_dir() {
+  // 只算一次：第一次调用就把目录建出来，后面所有模块拿的都是同一个路径。
+  static const std::wstring cached = [] {
+    wchar_t exe[MAX_PATH]{};
+    std::wstring dir;
+    if (GetModuleFileNameW(nullptr, exe, MAX_PATH)) {
+      dir.assign(exe);
+      const size_t slash = dir.find_last_of(L"\\/");
+      if (slash != std::wstring::npos) dir.resize(slash);
+    }
+    // 首选：与 exe 同级（绿色版形态，拷走整个文件夹就是全部数据）
+    if (!dir.empty()) {
+      const std::wstring p = dir + L"\\VEData";
+      if (CreateDirectoryW(p.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS) return p;
+    }
+    // 退路：exe 放在没有写权限的地方（Program Files 之类）
+    const std::wstring base = local_app_data();
+    if (base.empty()) return std::wstring();
+    CreateDirectoryW((base + L"\\VideoEditor").c_str(), nullptr);
+    const std::wstring p = base + L"\\VideoEditor\\VEData";
+    if (CreateDirectoryW(p.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS) return p;
+    return std::wstring();
+  }();
+  return cached;
+}
+
 std::wstring settings_path() {
-  const std::wstring base = local_app_data();
+  const std::wstring d = data_dir();
+  if (!d.empty()) return d + L"\\settings.txt";
+  const std::wstring base = local_app_data();  // 兜底：跟老版本同一个位置
   return base.empty() ? std::wstring() : base + L"\\VSE\\settings.txt";
+}
+
+// 老位置（%LOCALAPPDATA%\VSE\settings.txt）搬一次：升级后设置不丢，也不留两个真相。
+// 只在「新位置还没有文件」时搬，之后就以 VEData 为准。
+static void migrate_old_settings(const std::wstring &dst) {
+  if (dst.empty() || GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+  const std::wstring base = local_app_data();
+  if (base.empty()) return;
+  const std::wstring old = base + L"\\VSE\\settings.txt";
+  if (GetFileAttributesW(old.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+  if (CopyFileW(old.c_str(), dst.c_str(), FALSE)) trace(L"settings: 已从 " + old + L" 迁到 " + dst);
 }
 
 // 一行一个键，读不懂的行直接跳过：老版本的设置文件不该让新程序起不来。
 void settings_load(App &a) {
   const std::wstring p = settings_path();
+  migrate_old_settings(p);
   FILE *f = p.empty() ? nullptr : _wfopen(p.c_str(), L"rb");
   if (!f) {
     trace(L"settings load: 无文件 ⇒ 全部走出厂默认");
@@ -150,12 +161,10 @@ void settings_load(App &a) {
     const char *raw = line.c_str();
     int i0 = 0, i1 = 0, i2 = 0, i3 = 0, i4 = 0;
     double d0 = 0.0, d1 = 0.0;
-    // 文本的三行排在最前面：内容那一串里什么字符都可能出现（包括 "window 1 2 3 4 5"），
-    // 它带着自己的键名前缀，先按前缀认领就不会被后面的数值行误认。
-    if (line.rfind("text_content ", 0) == 0) {
-      a.text_def.content = wide_of(unescape_of(line.substr(13)));
-    } else if (line.rfind("text_content", 0) == 0 && line.size() == 12) {
-      a.text_def.content.clear();  // 空内容是合法值：下次新建的文本带就是空串
+    // 文本的内容行（老版本写过的 text_key / text_content）按需求不恢复：直接跳过，
+    // 内容永远从出厂默认「文本」起，只存样式与字体家族。
+    if (line.rfind("text_key ", 0) == 0 || line.rfind("text_content", 0) == 0) {
+      continue;
     } else if (line.rfind("text_family ", 0) == 0) {
       a.text_def.family = wide_of(line.substr(12));
     } else if (line.rfind("text ", 0) == 0) {
@@ -237,36 +246,37 @@ void settings_load(App &a) {
     ++n;
   }
   fclose(f);
+  a.text_def.normalize_keys();  // 键表不变量：非空、首键帧 0、帧互不相同、不排序
   wchar_t b[320];
   swprintf(b, 320,
            L"settings load: %d 项生效 窗口=%d %d,%d %dx%d 最大化=%d 分辨率=%dx%d 宽高比=%.3f/%.3f "
            L"帧率=%d/%.3f CRF=%d 速度=%d 码率=%d 无音频=%d 面板=%d 宽=%d 时间线高=%d 面板边=%d 位置锁=%d 缩放锁=%d "
-           L"网格=%d 小三角=%d%d%d%d%d%d%d",
+           L"网格=%d 小三角=%d%d%d%d%d%d%d%d",
            n, int(a.win_saved), a.win_x, a.win_y, a.win_w, a.win_h, int(a.win_max), m.width,
            m.height, m.par_x, m.par_y, m.fps, m.fps_base, m.crf, m.speed, m.bitrate,
            int(m.no_audio),
            int(a.sidebar_on), int(a.props_px), int(a.tl_px), int(a.props_side), int(a.lock_pos),
            int(a.lock_scale), int(a.preview_grid), int(a.panel_open[0]), int(a.panel_open[1]),
            int(a.panel_open[2]), int(a.panel_open[3]), int(a.panel_open[4]), int(a.panel_open[5]),
-           int(a.panel_open[6]));
+           int(a.panel_open[6]), int(a.panel_open[7]));
   trace(b);
   const TextVars &t = a.text_def;
   wchar_t w[200];
   swprintf(w, 200,
-           L"settings load 文本: 家族=%ls 内容=%d字 字号=%.4g 行距=%.4g 粗=%d 斜=%d 轮廓=%.6f "
+           L"settings load 文本: 家族=%ls 内容键=%d(首键=%d字) 字号=%.4g 行距=%.4g 粗=%d 斜=%d 轮廓=%.6f "
            L"边距=%.6f 圆度=%.6f",
-           t.family.c_str(), int(t.content.size()), t.size, t.line_spacing, int(t.bold),
-           int(t.italic), t.outline_width, t.box_margin, t.box_roundness);
+           t.family.c_str(), int(t.keys.size()), int(t.keys.empty() ? 0 : t.keys.front().content.size()),
+           t.size, t.line_spacing, int(t.bold), int(t.italic), t.outline_width, t.box_margin,
+           t.box_roundness);
   trace(w);
 }
 
 void settings_save(App &a) {
-  const std::wstring base = local_app_data();
-  if (base.empty()) {
-    set_status(a, L"保存失败：找不到本地应用数据目录");
+  const std::wstring dir = data_dir();
+  if (dir.empty()) {
+    set_status(a, L"保存失败：找不到可写的数据目录");
     return;
   }
-  CreateDirectoryW((base + L"\\VSE").c_str(), nullptr);  // 已存在的失败不用管
   const std::wstring p = settings_path();
   FILE *f = _wfopen(p.c_str(), L"wb");
   if (!f) {
@@ -303,21 +313,20 @@ void settings_save(App &a) {
   fprintf(f, "layout %d %d %d %d\n", int(a.sidebar_on), int(a.props_px), int(a.tl_px),
           int(a.props_side));
   fprintf(f, "%s\n", panel_line(a).c_str());  // 每一组标题左边的小三角
-  // 文本参数：存的是面板演文本时那一组此刻读写的东西（text_target），不是另一份副本 ——
-  // 选中一条文本带时改的写在它身上，下一次启动新建的文本带就从这一份抄起。
+  // 文本参数：只存样式与字体家族（内容不进启动默认，见 text_lines 注释）。
   const std::string tl = text_lines(text_target(a, props_clip(a)));
   fwrite(tl.data(), 1, tl.size(), f);
   fclose(f);
   wchar_t b[320];
   swprintf(b, 320,
            L"settings save -> %ls（分辨率=%dx%d 帧率=%d/%.3f CRF=%d 速度=%d 码率=%d 无音频=%d 面板=%d 宽=%d "
-           L"时间线高=%d 面板边=%d 位置锁=%d 缩放锁=%d 网格=%d 小三角=%d%d%d%d%d%d%d）",
+           L"时间线高=%d 面板边=%d 位置锁=%d 缩放锁=%d 网格=%d 小三角=%d%d%d%d%d%d%d%d）",
            p.c_str(), m.width, m.height, m.fps, m.fps_base, m.crf, m.speed, m.bitrate,
            int(m.no_audio),
            int(a.sidebar_on), int(a.props_px), int(a.tl_px), int(a.props_side), int(a.lock_pos),
            int(a.lock_scale), int(a.preview_grid), int(a.panel_open[0]), int(a.panel_open[1]),
            int(a.panel_open[2]), int(a.panel_open[3]), int(a.panel_open[4]), int(a.panel_open[5]),
-           int(a.panel_open[6]));
+           int(a.panel_open[6]), int(a.panel_open[7]));
   trace(b);
   set_status(a, L"已保存启动默认");
 }

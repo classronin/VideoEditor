@@ -139,8 +139,9 @@ std::vector<TextLine> text_lines(const std::wstring &s);
 // 指针落在串里的哪个字符边界。单行框只问 x；框子按行排版（line_h > 0）时 \n 是真换行，
 // 光标行由 y 定，行内列再由 x 定 —— 两个重载共用同一条「取最近的边界」规则。
 int text_index_at(Render2D &r, const std::wstring &s, float text_x, float x);
+// scroll = 框内已经向上滚走的像素（多行框行数超过框高时由调用方维护）。
 int text_index_at(Render2D &r, const std::wstring &s, const Rect &cell, float text_x, float line_h,
-                  float x, float y);
+                  float x, float y, float scroll = 0.0f);
 
 Rect but_num(Render2D &r, Block &blk, int id, const Rect &area, const wchar_t *label,
              const std::wstring &text, double softmin, double softmax, double step, double value,
@@ -154,8 +155,15 @@ Rect but_pulldown(Render2D &r, Block &blk, int id, const Rect &area, const std::
                   bool hot);
 // 文本输入框。line_h > 0 = 多行框：串里的 \n 各占一行，每行行高 line_h，格子放不下
 // （比如正在敲、行数又顶出一格）就裁在框内而不是让字爬出去。
+// scroll = 框内向上滚走的像素（只有内容超过框高时才有意义）；超过时框内右侧画一条竖滚动条。
+// sb_drag = 正按着那条滚动条的滑块（滑块提亮，与时间线/属性面板滚动条的按下态同一判据）。
 Rect but_text(Render2D &r, Block &blk, int id, const Rect &area, const std::wstring &text,
-              bool active, const TextSel *ts = nullptr, float line_h = 0.0f);
+              bool active, const TextSel *ts = nullptr, float line_h = 0.0f, float scroll = 0.0f,
+              bool sb_drag = false);
+// 多行框内部竖滚动条的几何：内容超过框高才 true（track = 槽里的条身，thumb = 滑块）。
+// 画（but_text）与命中/拖动（main.cpp 的 edit_scroll_press）读同一份算术，看到的 = 抓到的。
+bool text_scroll_geom(const Rect &area, float line_h, const std::wstring &text, float scroll,
+                      Rect *track, Rect *thumb);
 Rect but_tab(Render2D &r, Block &blk, int id, const Rect &area, const std::wstring &glyph,
              bool selected, bool hot);
 void draw_label(Render2D &r, const Rect &area, const std::wstring &text, Color col);

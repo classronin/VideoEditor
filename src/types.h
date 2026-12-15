@@ -99,8 +99,19 @@ enum StripKind : int { kStripMovie = 0, kStripSound = 1, kStripText = 2 };
 // 因为算子里的判据本来就含 alpha（effect_text.cc 的门是
 // `outline_width < 1 || outline_color[3] <= 0`），alpha 为 0 就是关。所以出厂默认的
 // 轮廓/方框 alpha 写 0 = 关（Blender 的默认是「颜色存着但标志没开」，同一个观感）。
+// 文本内容键：一条 = 「从这个条带内局部帧起，显示这段字」。
+// 文字不做插值 ⇒ 离散阶梯：当前局部帧取 frame <= 当前帧 的最后一条（末键保持到条尾）。
+// frame 是条带内局部帧（0 = 条带左缘），单位与时间线帧相同。
+struct TextKey {
+  double frame = 0.0;
+  std::wstring content;
+};
+
 struct TextVars {
-  std::wstring content = L"你好，世界";  // Blender 默认 "Text"；换行用 '\n'（手动回车，不做自动换行）
+  // 内容键列表：不变量 = 至少 1 条、首键 frame == 0、帧互不相同、**不按帧排序**
+  // （行顺序 = 创建顺序：「第二/第三条」是稳定槽位，改一条键的帧不会让别的行挪位；
+  // 求值由 content_at 按帧数值挑，不依赖顺序）。写完键表调 normalize_keys()。
+  std::vector<TextKey> keys;
   std::wstring family = L"Microsoft YaHei";  // DirectWrite 的家族名，出厂默认（本机字体表里确有此项）
   bool bold = false, italic = false;         // 对应 TextVars::flag 的 SEQ_TEXT_BOLD / _ITALIC
   // text_size 在 Blender 里就是「输出像素」，只按预览渲染比例折算一次
@@ -116,6 +127,41 @@ struct TextVars {
   float box_color[4] = {0.2f, 0.2f, 0.2f, 0.0f};
   double box_margin = 0.01;      // 相对画布宽（Blender：box_margin * image->x）
   double box_roundness = 0.0;    // 0..1，圆角半径 = roundness * 盒高 / 2
+
+  // 出厂默认 = 一条帧 0 的键，内容是「文本」。
+  TextVars() { keys.push_back(TextKey{0.0, L"文本"}); }
+
+  // 键表归一：帧夹到 >= 0、同帧合并（后写覆盖先写、占先写的槽位）、首键钉在帧 0。
+  // 不排序：行顺序 = 创建顺序（改一条键的帧不会让别的行换位）。
+  void normalize_keys() {
+    if (keys.empty()) keys.push_back(TextKey{0.0, L""});
+    for (TextKey &k : keys)
+      if (k.frame < 0.0) k.frame = 0.0;
+    std::vector<TextKey> out;
+    out.reserve(keys.size());
+    for (TextKey &k : keys) {
+      bool merged = false;
+      for (TextKey &o : out)
+        if (std::fabs(o.frame - k.frame) < 1e-9) {
+          o = std::move(k);  // 同帧：后写的赢，槽位留在先写那条
+          merged = true;
+          break;
+        }
+      if (!merged) out.push_back(std::move(k));
+    }
+    keys.swap(out);
+    keys.front().frame = 0.0;
+  }
+
+  // 当前局部帧显示哪一份内容 —— 全工程唯一的内容求值口（预览、取景框尺寸、导出都读它）。
+  // 顺序无关：在 frame <= 当前帧 的键里取 frame 最大的那一条（首键帧 0 是底）。
+  const std::wstring &content_at(double local_frame) const {
+    static const std::wstring kEmpty;
+    const TextKey *best = nullptr;
+    for (const TextKey &k : keys)
+      if (k.frame <= local_frame + 1e-9 && (!best || k.frame > best->frame)) best = &k;
+    return best ? best->content : kEmpty;
+  }
 };
 
 struct Clip {
@@ -200,6 +246,26 @@ struct Clip {
   // 组内所有其它成员 ⇒ 组永远是「两两相连」的团，没有相邻、同通道、间隙之类的要求，
   // 连接本身不携带任何数据，只有一条规则：选中一个 = 选中全组。
   std::vector<int64_t> connections;
+  // 连着的追踪（0 基，见 Tracker::id）。-1 = 没连。语义见 追踪设计.md：追踪在它自己的
+  // 时间区间内被拖动时，把位移量直接写进这一条的 ofs_x/ofs_y —— 只有一份真值，断开不结算。
+  int tracker_id = -1;
+};
+
+// 追踪 = 画面上一个圆圈（带 ID 字母），把位移量转手写进连着它的片段。
+// 这不是 Blender 的东西（它有 MovieClip 跟踪，但在 Clip Editor 里），是需求自造的，
+// 规格只写在 追踪设计.md 一处。
+//
+// 它不存「子片段相对我多少」：拖它就是批量改写别人的 ofs（区间内才写）。
+// 所以它不能打位置关键帧 —— 增量改写没有历史可回溯。
+struct Tracker {
+  int id = 0;                  // 0 基；显示成 A、B…Z、AA、AB…（Excel 列式）
+  double ofs_x = 0.0, ofs_y = 0.0;  // 输出像素，y 向上，与 Clip::ofs 同单位
+  double diam = 60.0;          // 圆圈直径，画布像素（跟随预览缩放，一直框住同一块画面）
+  int start = 0, end = 0;      // 帧，半开区间 [start, end)
+  // 位置曲线（0 = X、1 = Y）。拖圆圈 = 在**当前帧**钉一个键 —— 用户原话「它的位置已经在帧上
+  // 确定了」，也就是拖动等于替它按下那一行的菱形。空 = 静态，读上面两个标量
+  // （与 Clip 的 transform 同一套约定：标量只保存「没被动画覆盖时的值」）。
+  FCurve anim[2];
 };
 
 // 条带的「源时刻」「吃掉的源长度」「还能延多长」都随变速曲线变化，实现放在 retiming.h。
@@ -342,6 +408,9 @@ inline double display_ar(const OutputFormat &f) {
 struct Project {
   std::vector<Track> tracks;
   std::vector<Clip> clips;
+  // 追踪（需求自造，见 追踪设计.md）。它进快照 —— 撤消一步要回到当时的圆圈位置和区间。
+  // 不进设置文件：本工程没有工程文件，追踪和条带一样只在这次会话里活着。
+  std::vector<Tracker> trackers;
   OutputFormat fmt;
   double duration = 0.0;  // 时间线总时长（秒）
   // 通道数。Blender 5.x 恒建满 128 个通道（channels.cc:30-40），可见行数只由区域高度决定；

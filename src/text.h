@@ -30,11 +30,12 @@ struct Bitmap {
   uint64_t serial = 0;
 };
 
-// 当前样式对应的那张位图。内容/样式/画布宽完全没变就返回缓存里那一张（同一指针），
+// 当前样式对应的那张位图。content 是这一帧要显示的那份字（由调用方按内容键求值：
+// TextVars::content_at(局部帧)）。内容/样式/画布宽完全没变就返回缓存里那一张（同一指针），
 // 变了才重排一趟。画布宽参与排版只因为方框边距是它的比例（Blender：box_margin * image->x）；
 // 画布高与文字无关，所以不做键。content 为空或字号小于 1 ⇒ nullptr
 // （Blender 的 early_out_text / effects_can_render_text 同一道门）。
-const Bitmap *bitmap(const TextVars &t, int canvas_w);
+const Bitmap *bitmap(const TextVars &t, const std::wstring &content, int canvas_w);
 
 // 把这张位图原样写成一只 PNG。导出交给 ffmpeg 的只有文件，而透明只有 PNG/TIFF/WebP 这类
 // 容器装得下（JPG 没有 alpha 通道，字边缘会被填成一圈黑），所以排版器的图落盘只有这一条路。

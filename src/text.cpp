@@ -8,6 +8,7 @@
 #include <wincodec.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <map>
@@ -132,6 +133,10 @@ inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi 
 // 这就是 Blender 的那一份（effect_text.cc:600-660 的 JFA：JFA_INVALID=0xFFFF、先 step=1 再按
 // outline 宽度的 2 的幂折半）。种子阈值也照抄它的 `tmp_buf[i].w >= 128`。
 // 只关心 outline_px 以内的距离，所以最大步长取不小于 outline_px 的 2 的幂，够用且更便宜。
+//
+// 比的是**平方距离**，不是 hypotf：两种写法选出的最近种子逐点相同（单调变换），
+// 而 hypotf 每次要一次 sqrt 加范围检查 —— 字号 300、一行二十字时这张图一千万像素级，
+// 九邻域七趟就是六亿次，hypotf 那一下能吃掉整秒。这条是纯等价替换，像素一个不变。
 void jfa_seeds(const uint8_t *cov, int w, int h, int outline_px, std::vector<uint16_t> &sx,
                std::vector<uint16_t> &sy) {
   constexpr uint16_t kInvalid = 0xFFFF;
@@ -154,16 +159,17 @@ void jfa_seeds(const uint8_t *cov, int w, int h, int outline_px, std::vector<uin
       for (int x = 0; x < w; x++) {
         // 空格子也要参加：它这一趟就是从邻居那里「采纳」一个种子，跳过它则永远填不满。
         uint16_t best_x = kInvalid, best_y = kInvalid;
-        float best = 1e30f;
+        int64_t best2 = INT64_MAX;
         for (int dy = -1; dy <= 1; dy++) {
           for (int dx = -1; dx <= 1; dx++) {
             const int nx = x + dx * step, ny = y + dy * step;
             if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
             const size_t j = size_t(ny) * w + nx;
             if (bx[j] == kInvalid) continue;
-            const float d = std::hypotf(float(x) - bx[j], float(y) - by[j]);
-            if (d < best) {
-              best = d;
+            const int64_t ddx = int64_t(x) - bx[j], ddy = int64_t(y) - by[j];
+            const int64_t d2 = ddx * ddx + ddy * ddy;
+            if (d2 < best2) {
+              best2 = d2;
               best_x = bx[j];
               best_y = by[j];
             }
@@ -177,10 +183,10 @@ void jfa_seeds(const uint8_t *cov, int w, int h, int outline_px, std::vector<uin
 }
 
 // 量版心 → 排版 → 从画布上抄出墨迹 → 三层合成。成功返回 true，位图填好。
-bool render(const TextVars &t, int canvas_w, Bitmap &out) {
+bool render(const TextVars &t, const std::wstring &content, int canvas_w, Bitmap &out) {
   out = Bitmap{};
   g_err.clear();
-  if (t.content.empty() || t.size < 1.0) return true;  // 空内容/非法字号：没有位图，也不算失败
+  if (content.empty() || t.size < 1.0) return true;  // 空内容/非法字号：没有位图，也不算失败
   if (!ensure_factory()) return false;
 
   // 轮廓宽度、方框边距、留白都要等行高量出来才算（下面第二趟排版的行格就是 Blender 的
@@ -210,7 +216,7 @@ bool render(const TextVars &t, int canvas_w, Bitmap &out) {
   // 短行才真的落到中间来。
   fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
   IDWriteTextLayout *meas = nullptr;
-  hr = g_factory->CreateTextLayout(t.content.c_str(), UINT32(t.content.size()), fmt, 100000.0f,
+  hr = g_factory->CreateTextLayout(content.c_str(), UINT32(content.size()), fmt, 100000.0f,
                                    100000.0f, &meas);
   if (FAILED(hr)) {
     fmt->Release();
@@ -224,7 +230,7 @@ bool render(const TextVars &t, int canvas_w, Bitmap &out) {
   fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
 
   IDWriteTextLayout *layout = nullptr;
-  hr = g_factory->CreateTextLayout(t.content.c_str(), UINT32(t.content.size()), fmt, content_w,
+  hr = g_factory->CreateTextLayout(content.c_str(), UINT32(content.size()), fmt, content_w,
                                    100000.0f, &layout);
   fmt->Release();
   if (FAILED(hr)) {
@@ -313,7 +319,7 @@ bool render(const TextVars &t, int canvas_w, Bitmap &out) {
   {
     wchar_t tb[200];
     swprintf(tb, 200, L"排版: 字数=%d 字体=%ls 号=%.0f 行高=%.1f 图=%dx%d 墨=%dx%d 留白=%d",
-             int(t.content.size()), t.family.c_str(), t.size, line_h,
+             int(content.size()), t.family.c_str(), t.size, line_h,
              r1 >= r0 ? (c1 - c0 + 1 + 2 * pad) : 0, r1 >= r0 ? (r1 - r0 + 1 + 2 * pad) : 0,
              r1 >= r0 ? (c1 - c0 + 1) : 0, r1 >= r0 ? (r1 - r0 + 1) : 0, pad);
     app::trace(tb);
@@ -346,7 +352,10 @@ bool render(const TextVars &t, int canvas_w, Bitmap &out) {
       const float c = cov[i] / 255.0f;
 
       if (outline_px >= 1 && sx[i] != kInvalid) {
-        const float d = std::hypotf(float(x) - sx[i], float(y) - sy[i]);
+        // 这里必须开方（alpha 是「像素距离」的一次函数），但只开这一次：先用整数平方算，
+        // 再 sqrtf —— 与 hypotf 的差别在 float 的末位上，落到 1/255 的 alpha 里看不见。
+        const int ddx = x - int(sx[i]), ddy = y - int(sy[i]);
+        const float d = std::sqrt(float(ddx * ddx + ddy * ddy));
         // 它那条 fading：alpha = clamp(outline_width - distance + 1, 0, 1)（:686）。
         float alpha = clampf(float(outline_px) - d + 1.0f, 0.0f, 1.0f);
         if (alpha > 0.0f) {
@@ -428,13 +437,13 @@ bool render(const TextVars &t, int canvas_w, Bitmap &out) {
 // 键是样式的全部输入（哈希只是查找用的桶号，命中还要逐字段比原值，所以不存在「哈希撞了
 // 就用错图」）。文本条带数量是个位数，一帧里要画的样式远少于预算；但字号、边距这些是拖动
 // 能连改的，一路拖过去就是一串新样式，所以这张表要有上限（见 bitmap 里那一次清空）。
-uint64_t sig_of(const TextVars &t, int canvas_w) {
+uint64_t sig_of(const TextVars &t, const std::wstring &content, int canvas_w) {
   uint64_t h = 1469598103934665603ull;
   auto mix = [&h](const void *p, size_t n) {
     const uint8_t *b = static_cast<const uint8_t *>(p);
     for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
   };
-  mix(t.content.data(), t.content.size() * sizeof(wchar_t));
+  mix(content.data(), content.size() * sizeof(wchar_t));
   mix(t.family.data(), t.family.size() * sizeof(wchar_t));
   mix(&t.bold, sizeof(t.bold));
   mix(&t.italic, sizeof(t.italic));
@@ -446,30 +455,62 @@ uint64_t sig_of(const TextVars &t, int canvas_w) {
   mix(t.box_color, sizeof(t.box_color));
   mix(&t.box_margin, sizeof(t.box_margin));
   mix(&t.box_roundness, sizeof(t.box_roundness));
-  mix(&canvas_w, sizeof(canvas_w));
+  // 画布宽只通过「方框边距 = box_margin * 画布宽」进来（Blender：box_margin * image->x）。
+  // 方框关着就该跟它无关 —— 否则改一下「格式」的分辨率宽，所有文字都要重排一遍。
+  if (t.box_color[3] > 0.0f) mix(&canvas_w, sizeof(canvas_w));
   return h;
 }
 
 struct Entry {
   TextVars v;
+  std::wstring content;  // 这份缓存对应的那串字（内容键求值的结果）
   int canvas_w = 0;
   Bitmap b;
+  uint64_t use = 0;  // 最近一次被取用的序号：淘汰挑最久没用过的，正在画的条目一定是最新的
 };
 
 std::map<uint64_t, Entry> g_cache;
 uint64_t g_serial = 0;
+uint64_t g_tick = 0;
+size_t g_bytes = 0;
+// 预算按**字节**不是按条数（libass 也是这么管的：ass_cache.c:486-514）。一张 4K 文字位图
+// 就是几十 MB，按条数限没意义；按字节才能把「拖一次滑杆留下几十张旧样式」真正挤出去。
+// 至少留 8 条：一帧里同时要画的样式不会超过屏幕上的文字带数，8 条够覆盖来回切换。
+constexpr size_t kCacheBytes = size_t(128) << 20;
+constexpr size_t kCacheKeep = 8;
+
+// 最近四次交出去的 key。原因：draw_viewport 拿到某一串的指针之后，还会经 clip_base_rect →
+// clip_source_size → clip_size 再调一次 bitmap（同一个 key），这两次之间如果正好触发淘汰，
+// 把外层手上那张删掉，那个指针就成了野指针。所以淘汰时跳过这几条 —— 一份指针只活一帧，
+// 四次足够覆盖「一帧里同时在用的样式」。
+// 最近用过的 key（环形）。**同一个 key 只占一格**：一帧里同一条文本会被问两次
+// （draw_viewport 拿指针一次、clip_base_rect → clip_source_size 再一次），不去重的话
+// 一条文本就吃掉两格，四条同屏就能把彼此挤出缓存 → 每帧重排、界面发僵。
+// 十六格 = 同屏十六条文本各自的样式都还护得住；再多的部分靠 use 计数（最近用过的不会被挑中）。
+constexpr int kPinSlots = 16;
+uint64_t g_pin[kPinSlots] = {};
+int g_pin_at = 0;
+bool pinned(uint64_t k) {
+  for (uint64_t p : g_pin)
+    if (p == k) return true;
+  return false;
+}
+void pin_key(uint64_t k) {
+  if (pinned(k)) return;
+  g_pin[g_pin_at++ % kPinSlots] = k;
+}
 std::vector<std::wstring> g_families;
 bool g_families_done = false;
 
 }  // namespace
 
-const Bitmap *bitmap(const TextVars &t, int canvas_w) {
-  if (t.content.empty() || t.size < 1.0) return nullptr;
-  const uint64_t key = sig_of(t, canvas_w);
+const Bitmap *bitmap(const TextVars &t, const std::wstring &content, int canvas_w) {
+  if (content.empty() || t.size < 1.0) return nullptr;
+  const uint64_t key = sig_of(t, content, canvas_w);
   auto it = g_cache.find(key);
   // 命中还要比原值：哈希相同但字段不同（不可能，但这条比一次的成本是零）⇒ 认字段不认哈希。
   const bool same = it != g_cache.end() && it->second.canvas_w == canvas_w &&
-                    it->second.v.content == t.content && it->second.v.family == t.family &&
+                    it->second.content == content && it->second.v.family == t.family &&
                     it->second.v.bold == t.bold && it->second.v.italic == t.italic &&
                     it->second.v.size == t.size && it->second.v.line_spacing == t.line_spacing &&
                     it->second.v.outline_width == t.outline_width &&
@@ -478,17 +519,47 @@ const Bitmap *bitmap(const TextVars &t, int canvas_w) {
                     std::memcmp(it->second.v.color, t.color, sizeof(t.color)) == 0 &&
                     std::memcmp(it->second.v.outline_color, t.outline_color, sizeof(t.outline_color)) == 0 &&
                     std::memcmp(it->second.v.box_color, t.box_color, sizeof(t.box_color)) == 0;
-  if (same) return &it->second.b;
+  if (same) {
+    it->second.use = ++g_tick;  // 标记「这一帧在用」，淘汰时躲开它
+    pin_key(key);
+    return &it->second.b;
+  }
   Entry e;
   e.v = t;
+  e.content = content;
   e.canvas_w = canvas_w;
-  if (!render(t, canvas_w, e.b)) return nullptr;
+  if (!render(t, content, canvas_w, e.b)) return nullptr;
   if (e.b.px.empty()) return nullptr;
   e.b.serial = ++g_serial;
-  // 预算 64 张：一帧里要用的样式最多等于屏幕上的文本条带数，用不到这么多；超了就整张清空
-  // —— 拖一次滑杆留下的那几十张旧样式已经没有条带在指它们了。
-  if (g_cache.size() >= 64) g_cache.clear();
+  e.use = ++g_tick;
+  // 同一个 key 上若是「哈希撞了、字段不同」的老条目，先把它的字节退回去再覆盖。
+  if (it != g_cache.end()) {
+    g_bytes -= it->second.b.px.size();
+    g_cache.erase(it);
+  }
+  g_bytes += e.b.px.size();
   auto res = g_cache.insert_or_assign(key, std::move(e));
+  // 超预算就从最久没用过的开始扔，扔到够为止；但至少留 kCacheKeep 条 —— 正在画的那几张
+  // use 最大，永远不会被挑中（这就是以前「满 64 张整表清空、把在用的也扔掉」的替代）。
+  int dropped = 0;
+  while (g_bytes > kCacheBytes && g_cache.size() > kCacheKeep) {
+    auto old = g_cache.end();
+    for (auto i = g_cache.begin(); i != g_cache.end(); ++i) {
+      if (pinned(i->first)) continue;  // 外面可能正拿着它的指针，不许动
+      if (old == g_cache.end() || i->second.use < old->second.use) old = i;
+    }
+    if (old == g_cache.end()) break;  // 全被钉住了：这一帧就先超着，下一帧再说
+    g_bytes -= old->second.b.px.size();
+    g_cache.erase(old);
+    dropped++;
+  }
+  if (dropped) {
+    wchar_t tb[96];
+    swprintf(tb, 96, L"排版缓存: 淘汰=%d 剩=%d %.1fMB", dropped, int(g_cache.size()),
+             double(g_bytes) / (1024.0 * 1024.0));
+    app::trace(tb);
+  }
+  pin_key(key);
   return &res.first->second.b;
 }
 

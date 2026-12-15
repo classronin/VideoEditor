@@ -14,7 +14,11 @@
 namespace app {
 struct App;
 
-// %LOCALAPPDATA%\VSE\settings.txt；拿不到本地目录时返回空串。
+// 与 exe 同级的 VEData 文件夹：设置、库、将来的缓存都放这里，点击 exe 就自动建。
+// exe 所在目录写不了（例如放在 Program Files）才退到 %LOCALAPPDATA%\VideoEditor\VEData。
+// 两边都拿不到就返回空串 —— 调用方必须按「没有持久化位置」处理，不要往别处撒文件。
+std::wstring data_dir();
+// VEData\settings.txt；拿不到任何位置时返回空串。
 std::wstring settings_path();
 // 启动时（建窗口之前）调用：文件不存在或某行读坏都不出声，那一项就保持出厂值。
 void settings_load(App &a);

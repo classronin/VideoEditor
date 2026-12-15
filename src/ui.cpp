@@ -79,7 +79,10 @@ bool num_drag_update(const Block &blk, NumDrag &d, int mx, bool shift) {
 
   const double softrange = d.map_max - d.map_min;
   const bool is_float = it->is_float;
-  const float fac = shift ? 0.05f : 1.0f;  // mouse_scale_warp_factor（:690）
+  const double fac = shift ? 0.05f : 1.0f;  // mouse_scale_warp_factor（:690）
+  // 拖动张力（本工程自调，Blender 原版是 1.0）：按像素累加的 dragf 乘这个增益，
+  // 否则 100% → 5% 这种跨度在窄面板里一次拖不到（非线性段是二次曲线）。
+  const double kDragGain = 2.5;
 
   // 以下直到映射结束都是 interface_handlers.cc:6134-6240 的逐行翻译。
   double deler = 500.0;
@@ -101,7 +104,7 @@ bool num_drag_update(const Block &blk, NumDrag &d, int mx, bool shift) {
                                 : 1.0;
   if (!is_float) non_linear_scale = std::max(non_linear_scale, 0.5 * btheme::scale);
 
-  d.dragf += float((mx - d.draglastx) / deler * non_linear_scale);
+  d.dragf += float((mx - d.draglastx) / deler * non_linear_scale * kDragGain);
   // 触到真正的软边界时钉住 dragf，回拖不会“空转”（:6180-6185）。
   if (d.map_min == it->softmin) d.dragf = std::max(d.dragf, 0.0f);
   if (d.map_max == it->softmax) d.dragf = std::min(d.dragf, 1.0f);
@@ -139,7 +142,11 @@ static void emboss(Render2D &r, const Rect &area, const btheme::Wcol &w, bool ac
   r.rring(area, rad, btheme::pixelsize, w.outline);
 }
 
-static float text_y(const Rect &area) { return area.y + (area.h - btheme::font_px) * 0.5f; }
+// 字在行里上下居中：用真实行高 text_height（tmHeight + externalLeading）而不是 font_px ——
+// 字形实际占的是一整个行高框，拿 font_px 居中会让字的下沿（字脚）探出到下一行外面去。
+static float text_y(Render2D &r, const Rect &area) {
+  return area.y + (area.h - float(r.text_height(btheme::font_px))) * 0.5f;
+}
 
 // 编辑态的选区底色 + 光标。两者都按「画出来的那串字」的左边界换算，所以 but_num 的
 // 居中排版和 but_text 的左对齐排版共用这一段。
@@ -147,18 +154,19 @@ static float text_y(const Rect &area) { return area.y + (area.h - btheme::font_p
 // 是整行选中），但竖条只能有一根 —— 夹到行首/行尾的假光标会在每一行都立一根。
 static void draw_caret_sel(Render2D &r, const Rect &area, const std::wstring &text, float tx,
                            const TextSel &ts, bool show_caret = true) {
-  const float pad = 0.25f * area.h;
+  // 选区/光标的竖向量 = 字体真实行高（r.text_height），在格子里上下居中 —— 原来取
+// 0.25*格高 做上下留白，20px 的格子里竖线只剩 10px，比字矮半截。
   const int n = int(text.size());
   auto edge = [&](int i) {
     return tx + r.text_width(text.substr(0, std::clamp(i, 0, n)), btheme::font_px);
   };
+  const float ch = std::min(float(r.text_height(btheme::font_px)), area.h);
+  const float cy = area.y + (area.h - ch) * 0.5f;
   const Color cur = btheme::widget_text_cursor;
   const int lo = std::min(ts.caret, ts.sel), hi = std::max(ts.caret, ts.sel);
   if (hi > lo)
-    r.rect({edge(lo), area.y + pad, edge(hi) - edge(lo), area.h - pad * 2.0f},
-           Color{cur.r, cur.g, cur.b, 0x55});
-  if (show_caret)
-    r.rect({edge(ts.caret), area.y + pad, btheme::pixelsize, area.h - pad * 2.0f}, cur);
+    r.rect({edge(lo), cy, edge(hi) - edge(lo), ch}, Color{cur.r, cur.g, cur.b, 0x55});
+  if (show_caret) r.rect({edge(ts.caret), cy, btheme::pixelsize, ch}, cur);
 }
 
 // 指针 x 落在哪个字符边界上：取距离最近的那一个（0 = 串首，len = 串尾）。
@@ -200,9 +208,10 @@ static std::vector<std::wstring> split_lines(const std::wstring &s) {
 // （光标和选区存的始终是扁平下标，编辑、提交、撤消都只认那一个数）。
 // 落在行尾之后 = 夹到行尾；\n 自己算左边那一行的末尾，不算下一行的开头。
 int text_index_at(Render2D &r, const std::wstring &s, const Rect &cell, float text_x, float line_h,
-                  float x, float y) {
+                  float x, float y, float scroll) {
   const std::vector<std::wstring> lines = split_lines(s);
-  int line = int((y - cell.y) / line_h);
+  // scroll = 框内上滚的像素：先加回去才是内容自己的坐标。
+  int line = int((y - cell.y + scroll) / line_h);
   line = std::clamp(line, 0, int(lines.size()) - 1);
   size_t base = 0;
   for (int i = 0; i < line; ++i) base += lines[size_t(i)].size() + 1;
@@ -231,7 +240,7 @@ Rect but_num(Render2D &r, Block &blk, int id, const Rect &area, const wchar_t *l
   float x = area.x + pad, wbox = area.w - pad * 2.0f;
   if (label && *label) {
     float lw = r.text_width(label, btheme::font_px);
-    r.text(x, text_y(area), label, btheme::font_px, w.text);
+    r.text(x, text_y(r, area), label, btheme::font_px, w.text);
     x += lw + pad;
     wbox -= lw + pad;
   }
@@ -239,7 +248,7 @@ Rect but_num(Render2D &r, Block &blk, int id, const Rect &area, const wchar_t *l
   float tw = r.text_width(text, btheme::font_px);
   const float tx = x + std::max(0.0f, (wbox - tw) * 0.5f);
   if (ts) draw_caret_sel(r, area, text, tx, *ts);
-  r.text(tx, text_y(area), text, btheme::font_px, tc);
+  r.text(tx, text_y(r, area), text, btheme::font_px, tc);
 
   Item it;
   it.rect = area;
@@ -264,7 +273,7 @@ Rect but_push(Render2D &r, Block &blk, int id, const Rect &area, const std::wstr
   emboss(r, area, w, false);
   if (hot) r.rrect(area, btheme::radius(w.roundness), btheme::wcol_tool.inner_sel);
   float tw = r.text_width(text, btheme::font_px);
-  r.text(area.x + (area.w - tw) * 0.5f, text_y(area), text, btheme::font_px,
+  r.text(area.x + (area.w - tw) * 0.5f, text_y(r, area), text, btheme::font_px,
          hot ? w.text_sel : w.text);
   Item it;
   it.rect = area;
@@ -284,13 +293,13 @@ Rect but_toggle(Render2D &r, Block &blk, int id, const Rect &area, const wchar_t
   float x = area.x + pad;
   if (label && *label) {
     float lw = r.text_width(label, btheme::font_px);
-    r.text(x, text_y(area), label, btheme::font_px, w.text);
+    r.text(x, text_y(r, area), label, btheme::font_px, w.text);
     x += lw + pad;
   }
   const wchar_t *t = text && *text ? text : (on ? L"开" : L"关");
   // 没有左标签时文字居中（Blender 的按钮文字默认就是居中的：X / Y 这种开关只有文字）。
   float tx = (label && *label) ? x : area.x + (area.w - r.text_width(t, btheme::font_px)) * 0.5f;
-  r.text(tx, text_y(area), t, btheme::font_px, on ? w.text_sel : w.text);
+  r.text(tx, text_y(r, area), t, btheme::font_px, on ? w.text_sel : w.text);
   Item it;
   it.rect = area;
   it.id = id;
@@ -307,7 +316,7 @@ Rect but_pulldown(Render2D &r, Block &blk, int id, const Rect &area, const std::
   if (hot) r.rrect(area, btheme::radius(w.roundness), w.inner_sel);
   float pad = 0.5f * btheme::u(1.0f);
   float tw = r.text_width(text, btheme::font_px);
-  r.text(area.x + (area.w - tw) * 0.5f, text_y(area), text, btheme::font_px,
+  r.text(area.x + (area.w - tw) * 0.5f, text_y(r, area), text, btheme::font_px,
          hot ? w.text_sel : w.text);
   Item it;
   it.rect = area;
@@ -319,8 +328,35 @@ Rect but_pulldown(Render2D &r, Block &blk, int id, const Rect &area, const std::
   return area;
 }
 
+// 多行框内部竖滚动条几何 —— 数值与属性面板那条竖滚动条同一套
+//（ops.cpp props_scroll_slot / props_scroll_trough / props_scroll_thumb 与 draw.cpp draw_scrollbar）：
+// 槽宽 0.45*unit+2*pixelsize，条身从槽外缘让开 0.1*unit，上下 inset 0.25*unit，
+// 滑块最短 30*scale、随滚动量在槽内按比例移动。
+bool text_scroll_geom(const Rect &area, float line_h, const std::wstring &text, float scroll,
+                      Rect *track, Rect *thumb) {
+  if (track) *track = Rect{};
+  if (thumb) *thumb = Rect{};
+  if (line_h <= 0.0f || area.h <= 0.0f) return false;
+  const float total = float(split_lines(text).size()) * line_h;
+  const float over = total - area.h;
+  if (over <= 0.0f) return false;
+  const float unit = btheme::u(1.0f);
+  const float slot = 0.45f * unit + 2.0f * btheme::pixelsize;
+  const float edge_pad = 0.1f * unit;
+  const float inset = 0.25f * unit;
+  const float scr = std::clamp(scroll, 0.0f, over);
+  const Rect t{area.x + area.w - slot, area.y + inset, slot - edge_pad,
+               std::max(0.0f, area.h - 2.0f * inset)};
+  const float th =
+      std::clamp(t.h * area.h / total, std::min(t.h, 30.0f * btheme::scale), t.h);
+  const Rect k{t.x, t.y + (t.h - th) * (scr / over), t.w, th};
+  if (track) *track = t;
+  if (thumb) *thumb = k;
+  return true;
+}
+
 Rect but_text(Render2D &r, Block &blk, int id, const Rect &area, const std::wstring &text,
-              bool active, const TextSel *ts, float line_h) {
+              bool active, const TextSel *ts, float line_h, float scroll, bool sb_drag) {
   // wcol_text：底 0x1d1d1d，编辑态 0x181818（userdef_default_theme.c:70-72）。
   // 文字左对齐；编辑态画选区与光标（widget_text_cursor 0x71a8ff）。
   const btheme::Wcol &w = btheme::wcol_text;
@@ -335,8 +371,16 @@ Rect but_text(Render2D &r, Block &blk, int id, const Rect &area, const std::wstr
     lines = split_lines(text);
   else
     lines.push_back(text);
-  r.push_clip(area);  // 正在敲、行数顶出格子的那几行裁在框内，不爬到下一行上去
-  float yy = area.y;
+  // 内容超过框高：框内右侧让出一整条槽给滚动条（几何在 text_scroll_geom，与命中同一份），
+// 文字按 scroll 上移、裁在槽左侧。
+  Rect track, knob;
+  const bool bar = line_h > 0.0f && text_scroll_geom(area, lh, text, scroll, &track, &knob);
+  const float unit = btheme::u(1.0f);
+  const float slot = bar ? 0.45f * unit + 2.0f * btheme::pixelsize : 0.0f;
+  const float scr = bar ? std::clamp(scroll, 0.0f, float(lines.size()) * lh - area.h) : 0.0f;
+  const Rect inner = bar ? Rect{area.x, area.y, area.w - slot, area.h} : area;
+  r.push_clip(inner);  // 正在敲、行数顶出格子的那几行裁在框内，不爬到下一行上去
+  float yy = area.y - scr;
   size_t base = 0;
   for (size_t i = 0; i < lines.size(); ++i) {
     const Rect ln{area.x, yy, area.w, lh};
@@ -348,11 +392,30 @@ Rect but_text(Render2D &r, Block &blk, int id, const Rect &area, const std::wstr
       const bool here = ts->caret >= int(base) && ts->caret <= int(base + len);
       draw_caret_sel(r, ln, lines[i], x, {c, s}, here);
     }
-    r.text(x, text_y(ln), lines[i], btheme::font_px, tc);
+    if (yy + lh >= area.y && yy <= area.y + area.h)  // 框外整行不画
+      r.text(x, text_y(r, ln), lines[i], btheme::font_px, tc);
     base += size_t(len) + 1;  // +1 = 这一行末尾那个换行符也占一个字符位
     yy += lh;
   }
   r.pop_clip();
+  if (bar) {
+    // 轨道 + 滑块：和 draw.cpp draw_scrollbar 同一种画法（平色圆角块，滑块两头带暗圆点）；
+    // 按着滑块（sb_drag）时提亮 —— 和左侧面板滚动条按下的判据相同。
+    const float rad = btheme::wcol_scroll.roundness * track.w;
+    r.rrect(track, rad, btheme::wcol_scroll.inner);
+    Color kc = btheme::wcol_scroll.item;
+    if (sb_drag) {
+      auto up = [](uint8_t v) { return uint8_t(v >= 250 ? 255 : v + 5); };
+      kc = Color{up(kc.r), up(kc.g), up(kc.b), kc.a};
+    }
+    r.rrect(knob, rad, kc);
+    if (knob.h > 0.6f * unit) {
+      const float cr = 0.3f * track.w, cx = track.x + track.w * 0.5f;
+      const Color cc{0, 0, 0, 128};
+      for (float cy : {knob.y + 0.5f * track.w, knob.y + knob.h - 0.5f * track.w})
+        r.rrect({cx - cr, cy - cr, 2.0f * cr, 2.0f * cr}, rad, cc);
+    }
+  }
   Item it;
   it.rect = area;
   it.id = id;
@@ -372,7 +435,7 @@ Rect but_tab(Render2D &r, Block &blk, int id, const Rect &area, const std::wstri
                                              0.5f)
                                : btheme::wcol_tab.inner));
   float tw = r.text_width(glyph, btheme::font_px);
-  r.text(area.x + (area.w - tw) * 0.5f, text_y(area), glyph, btheme::font_px,
+  r.text(area.x + (area.w - tw) * 0.5f, text_y(r, area), glyph, btheme::font_px,
          selected ? btheme::wcol_tab.text_sel : btheme::wcol_tab.text);
   Item it;
   it.rect = area;
@@ -384,7 +447,7 @@ Rect but_tab(Render2D &r, Block &blk, int id, const Rect &area, const std::wstri
 }
 
 void draw_label(Render2D &r, const Rect &area, const std::wstring &text, Color col) {
-  r.text(area.x, text_y(area), text, btheme::font_px, col);
+  r.text(area.x, text_y(r, area), text, btheme::font_px, col);
 }
 
 void panel_box(Render2D &r, const Rect &area, bool open) {
@@ -655,7 +718,7 @@ void Popover::draw(Render2D &r) {
         r.rrect(hr, btheme::radius(btheme::wcol_menu_item.roundness), btheme::wcol_menu_item.inner_sel);
         tc = btheme::wcol_menu_item.text_sel;
       }
-      float ty = row.y + (row.h - btheme::font_px) * 0.5f;
+      float ty = row.y + (row.h - float(r.text_height(btheme::font_px))) * 0.5f;
       float tx = row.x + pad + lv.icon_w;
       if (!e.enabled)
         tc = btheme::mix(btheme::wcol_menu_item.text, btheme::wcol_menu_back.inner, 0.5f);

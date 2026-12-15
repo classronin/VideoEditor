@@ -14,7 +14,8 @@ void trace(const std::wstring &s);
 double now_seconds();
 // 片段的像素网格（Clip::res_w/h，0 = 跟源）。预览与导出必须读同一句，声明在这里，
 // 定义在 ops.cpp —— export.cpp 拿不到 app.h，所以只借这一个名字。
-void clip_size(const Clip &c, int fmt_width, int *w, int *h);
+// local_frame = 条带内局部帧：文本按它给内容键求值（导出已把文本按内容键切成片，传切片局部 0）。
+void clip_size(const Clip &c, int fmt_width, double local_frame, int *w, int *h);
 }
 using app::clip_size;
 using app::now_seconds;
@@ -86,6 +87,36 @@ Clip sub_slice(const Clip &c, double from, double to) {
   w.source_in = c.source_in + a * spd;
   w.retiming = {{0.0, w.source_in}, {w.duration, w.source_in + (b - a) * spd}};
   return w;
+}
+
+// 文本内容键是离散阶梯：导出按「一段画面一张固定位图」走，所以按键的帧边界把文本条带
+// 切成几片，每片只留一条内容键（帧 0 = 这片起点的文字）。这样下游 sub_slice / 分组 /
+// build_layer 全都只看见「一条固定文字的文本带」，和预览按帧求值是同一个结果。
+std::vector<Clip> text_key_slices(const Clip &c, const OutputFormat &fmt) {
+  const int64_t f0 = fmt.t_to_frame(c.timeline_start);
+  const int64_t f1 = fmt.t_to_frame(c.timeline_start + c.duration);
+  std::vector<int64_t> cuts = {f0};
+  for (const TextKey &k : c.text.keys) {
+    const int64_t f = f0 + int64_t(std::llround(k.frame));
+    if (f > f0 && f < f1) cuts.push_back(f);
+  }
+  std::sort(cuts.begin(), cuts.end());
+  cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+  const double fps = fmt.fps_value();
+  std::vector<Clip> out;
+  if (fps <= 0.0) return out;
+  for (size_t i = 0; i < cuts.size(); ++i) {
+    const double a = double(cuts[i]) / fps;
+    const double b = (i + 1 < cuts.size()) ? double(cuts[i + 1]) / fps
+                                           : (c.timeline_start + c.duration);
+    if (b - a <= 1e-9) continue;
+    Clip s = c;
+    s.timeline_start = a;
+    s.duration = b - a;
+    s.text.keys.assign(1, TextKey{0.0, c.text.content_at(double(cuts[i] - f0))});
+    out.push_back(std::move(s));
+  }
+  return out;
 }
 
 // 逐帧求值的表达式：调用方（C++）每帧算一次值，这里把这条折线编成一棵平衡的 if 树。
@@ -217,7 +248,11 @@ bool build_export(const Project &p, const std::wstring &out_path, ExportCommand 
       // 文本没有媒体文件：它的「画面」由 DirectWrite 现排在画布尺寸上（见 text.cpp），
       // 导出与预览调同一个函数、传同一个画布宽 ⇒ 拿到的是同一张位图（缓存里同一个号），
       // 这里没有 info 可查，也不许在这里查。没有墨迹（空内容、只有空格、排版失败）就没有画面。
-      if (!txt::bitmap(c.text, p.fmt.width)) continue;
+      // 内容键表里每一条都可能是空的 ⇒ 全都空才跳过这条带。
+      bool any = false;
+      for (const TextKey &k : c.text.keys)
+        if (!k.content.empty()) any = true;
+      if (!any) continue;
     } else {
       if (!c.info || c.info->width <= 0 || c.info->height <= 0) return fail(L"片段缺少媒体信息");
     }
@@ -246,8 +281,18 @@ bool build_export(const Project &p, const std::wstring &out_path, ExportCommand 
     // 变速曲线在导出前摊平：每一段单独成一个「恒速」片段（Blender 也是一段一个常速，
     // retiming_sound_animation_data_set:1246-1274 给每段挂一个恒定音程），
     // 所以图里不需要逐帧变帧率，setpts 那一套照旧。
-    for (Clip &w : retiming_slices(*c, s - c->timeline_start, e - c->timeline_start))
-      work.push_back(std::move(w));
+    if (c->kind == kStripText && c->text.keys.size() > 1) {
+      // 文本内容键：先按整条带的键帧切成若干恒字切片，再和 [s,e] 取交（帧范围可能切到中间）。
+      for (Clip &ts : text_key_slices(*c, p.fmt)) {
+        const double sa = std::max(s, ts.timeline_start);
+        const double sb = std::min(e, ts.timeline_start + ts.duration);
+        if (sb - sa <= 1e-6) continue;
+        work.push_back(sub_slice(ts, sa, sb));
+      }
+    } else {
+      for (Clip &w : retiming_slices(*c, s - c->timeline_start, e - c->timeline_start))
+        work.push_back(std::move(w));
+    }
   }
   if (work.empty()) return fail(L"帧范围内没有任何条带：先调大「帧范围-结束」");
 
@@ -327,7 +372,8 @@ bool build_export(const Project &p, const std::wstring &out_path, ExportCommand 
   for (auto &ls : seg_layers)
     for (Layer &ly : ls) {
       const txt::Bitmap *bm =
-          ly.c.kind == kStripText ? txt::bitmap(ly.c.text, p.fmt.width) : nullptr;
+          ly.c.kind == kStripText ? txt::bitmap(ly.c.text, ly.c.text.content_at(0.0), p.fmt.width)
+                                  : nullptr;
       std::wstring key = ly.c.source_path;
       if (bm) key = temp_path(L"vse_text_" + std::to_wstring(bm->serial), L".png");
       auto it = src_of.find(key);
@@ -390,7 +436,8 @@ bool build_export(const Project &p, const std::wstring &out_path, ExportCommand 
     // 段速=1（文本没有内在时长，变速那把键本来就拒绝它）、源内左缘=0、帧号=tick 号。
     // 这四个量定死之后，下面的裁切/缩放/旋转/摆放/逐帧采样一条算式都不分叉。
     const bool text = c.kind == kStripText;
-    const txt::Bitmap *bm = text ? txt::bitmap(c.text, p.fmt.width) : nullptr;
+    const txt::Bitmap *bm =
+        text ? txt::bitmap(c.text, c.text.content_at(0.0), p.fmt.width) : nullptr;
     const double sfps = text ? fps : c.info->src_fps();
     const double src_in = text ? 0.0 : c.source_in;
     long long sw = text ? bm->w : c.info->width, sh = text ? bm->h : c.info->height;
@@ -400,7 +447,7 @@ bool build_export(const Project &p, const std::wstring &out_path, ExportCommand 
     const long long nsw = sw, nsh = sh;
     {
       int cw = 0, chh = 0;
-      clip_size(c, p.fmt.width, &cw, &chh);
+      clip_size(c, p.fmt.width, 0.0, &cw, &chh);
       if (cw > 0 && chh > 0) {
         sw = cw;
         sh = chh;

@@ -380,7 +380,8 @@ struct PropRows {
       // 面板拖窄到标签列放不下时这一行不画标签：整串文字往左溢出会爬出面板框，
       // 那比「这一行暂时没标签」更糟。
       if (tx >= rr.x) {
-        r.text(tx, rr.y + (rr.h - btheme::font_px) * 0.5f, label, btheme::font_px, tc);
+        r.text(tx, rr.y + (rr.h - float(r.text_height(btheme::font_px))) * 0.5f, label,
+             btheme::font_px, tc);
       }
     }
     return {lx, rr.y, rr.x + rr.w - lx, rr.h};
@@ -432,7 +433,7 @@ static void draw_topbar(App &a) {
   r.rect(a.topbar, btheme::topbar);
   HeaderRow hr(a, a.topbar);
   struct Item { const wchar_t *name; int menu; };
-  const Item items[] = {{L"默认", kMDefault},
+  const Item items[] = {{L"文件", kMDefault},
                         {L"面板", kMPanelSide},
                         {L"下载", kMDownload},
                         {L"网络", kMGrid}};
@@ -628,6 +629,43 @@ static void draw_framing(App &a) {
   }
 }
 
+// 追踪圆圈（需求自造，见 追踪设计.md）。画的是编辑器叠加层，**不进导出** ——
+// 导出走 export.cpp 的独立渲染，从来不经过这里。
+// 圆圈：48 段折线（Render2D 没有画圆的接口，折线是最省的一档，正圆看不出来）；
+// 标签：ID 字母画在圆圈正上方，白字 + 黑描边 1px（四向各画一次黑，最后压白字）。
+static void draw_trackers(App &a, const Rect &box) {
+  Render2D &r = a.r2d;
+  const int N = 48;
+  const float lw = 1.5f * btheme::pixelsize;
+  for (const Tracker &t : a.project.trackers) {
+    if (!tracker_active(a, t)) continue;  // 区间外不画：看不见就不该占画面
+    float cx = 0, cy = 0, rad = 0;
+    tracker_circle(a, t, box, &cx, &cy, &rad);
+    if (rad < 1.0f) continue;
+    Color col = tracker_color(t.id);
+    float px = cx + rad, py = cy;
+    for (int i = 1; i <= N; ++i) {
+      const float ang = 6.2831853f * float(i) / float(N);
+      const float qx = cx + std::cos(ang) * rad, qy = cy + std::sin(ang) * rad;
+      r.line_seg(px, py, qx, qy, lw, col);
+      px = qx;
+      py = qy;
+    }
+    // ID 标签：贴着圆圈上缘往外一格，白字黑描边。
+    const std::wstring lab = tracker_label(t.id);
+    const float tw = r.text_width(lab, btheme::font_px);
+    const float tx = cx - tw * 0.5f;
+    const float ty = cy - rad - float(btheme::font_px) - 2.0f * btheme::pixelsize;
+    const Color ink{0, 0, 0, 230};
+    const float d = btheme::pixelsize;
+    r.text(tx - d, ty, lab, btheme::font_px, ink);
+    r.text(tx + d, ty, lab, btheme::font_px, ink);
+    r.text(tx, ty - d, lab, btheme::font_px, ink);
+    r.text(tx, ty + d, lab, btheme::font_px, ink);
+    r.text(tx, ty, lab, btheme::font_px, Color{255, 255, 255, 255});
+  }
+}
+
 // 预览网格（顶栏「网络」）：画幅八等到分，横竖各七条，中线亮一档，正中心再点一个像素。
 // 线的依据只有画幅自己的边长（对象给的数），不随预览缩放变密，也不进导出。
 static void draw_preview_grid(App &a, const Rect &box) {
@@ -672,8 +710,12 @@ static void draw_viewport(App &a) {
     for (Clip *c : stack) {
       // 画面只有两条来源：影片问解码器，文本问排版器（现排一张透明位图，样式没脏就复用同一张）。
       // 音带不产画面，所以它两条都不问。
+      // 文本这一帧显示哪一份字：内容键按条带内局部帧求值（离散阶梯），求值口只有 content_at。
       const txt::Bitmap *bm =
-          c->kind == kStripText ? txt::bitmap(c->text, a.project.fmt.width) : nullptr;
+          c->kind == kStripText
+              ? txt::bitmap(c->text, c->text.content_at(clip_local_frame(a, *c, a.cur_frame())),
+                            a.project.fmt.width)
+              : nullptr;
       int fw = 0, fh = 0;
       const uint8_t *bgra = nullptr;
       uint64_t token = 0;
@@ -693,7 +735,14 @@ static void draw_viewport(App &a) {
       }
       Rect src = clip_base_rect(a, *c, box);
       int sw = 0, sh = 0;
-      clip_source_size(a, *c, &sw, &sh);
+      // 文本的「源」就是上面那张位图本身（clip_size 对文本也是这么答的），这里直接用，
+      // 不再经 clip_source_size 重问一次 bitmap —— 那条路每帧多一次排版器查询，没有新信息。
+      if (c->kind == kStripText) {
+        sw = fw;
+        sh = fh;
+      } else {
+        clip_source_size(a, *c, &sw, &sh);
+      }
       float sx = sw ? float(fw) / sw : 1.0f;
       float sy = sh ? float(fh) / sh : 1.0f;
       int cl = int(c->crop_l * sx), cr = int(c->crop_r * sx);
@@ -717,6 +766,9 @@ static void draw_viewport(App &a) {
   // 取景框最后画：每条一只，画在画布的裁剪之外（画面被画幅裁掉时框还在，
   // 和 Blender 的预览轮廓一样是叠在图像之上的 UI 层）。
   draw_framing(a);
+  // 追踪圆圈压在取景框之上：它是「父」，取景框是被它推着走的那一层。两者都要能拖，
+  // 而圆圈半径小、更容易点不中，所以让它在上。
+  draw_trackers(a, box);
   // 网格压在绿框之上、蚂蚁线之下：绿框是要拖的东西，被格子糊住就找不到边界；导出边界
   // 那条线仍然要赢过一切。
   draw_preview_grid(a, box);
@@ -775,8 +827,8 @@ static void draw_scrub(App &a) {
            btheme::seq_grid);
     std::wstring label = ruler_label(a, float(frame), float(step));
     float lw = r.text_width(label, btheme::font_px);
-    float ty = a.scrub.y + a.scrub.h * 0.5f + 4.0f * btheme::scale -
-               float(r.text_height(btheme::font_px));
+    // 标尺数字竖直居中（需求；Blender 原版是「带中心 + 4*scale」把字压在偏下）。
+    float ty = a.scrub.y + (a.scrub.h - float(r.text_height(btheme::font_px))) * 0.5f;
     r.text(std::truncf(x - lw * 0.5f), ty, label, btheme::font_px, btheme::scrub_text);
   }
   draw_playhead(a);
@@ -825,8 +877,9 @@ static void draw_playhead(App &a) {
   Rect box{region_x - box_w * 0.5f, box_top, box_w + 1.0f, box_bot - box_top};
   r.rect(box, bg);
   r.rrect(box.inset(outline, outline, outline, outline), 4.0f * btheme::scale, fg);
+  // 框内数字竖直居中（需求；Blender 原版往抬 0.38 字号，偏顶）。
   const int th = r.text_height(btheme::font_px);
-  float ty = a.scrub.y + a.scrub.h * 0.5f + int(btheme::font_px * 0.38f) - float(th);
+  float ty = a.scrub.y + (a.scrub.h - float(th)) * 0.5f;
   r.text(region_x - text_w * 0.5f, ty, str, btheme::font_px, btheme::seq_text_hi);
 
   // tip：从框底往下收口到竖线宽度（draw_playhead_tip 的四点三角带）。
@@ -838,13 +891,67 @@ static void draw_playhead(App &a) {
         stalk_x0 + outline, tip_bottom, fg);
 }
 
+// ================================================================ 追踪道（需求自造）
+//
+// 条带区正上方自己的一行（1 个通道行高，a.track_lane / a.track_chan，layout 分配的真占位）：
+// 不盖任何通道行，通道数（project.tracks / chan_count / track_rows）也一个都不改。
+// 命中顺序里排在 lane_press 之前只是习惯性的「上层先问」，两块矩形本来就不重叠。
+static void draw_track_lane(App &a) {
+  const Rect lane = track_lane_rect(a);
+  const Rect ch = track_lane_chan(a);
+  if (lane.h <= 0.0f || lane.w <= 0.0f) return;
+  Render2D &r = a.r2d;
+  // 底色比通道行暗一格：一眼能看出这一条不是通道，是另一种东西。
+  const Color back = btheme::shade(btheme::chan_back, 0x0a);
+  r.rect(lane, back);
+  r.rect(ch, back);
+  r.rect({lane.x, lane.y + lane.h - btheme::pixelsize, lane.w, btheme::pixelsize},
+         btheme::editor_outline);
+  r.rect({ch.x, ch.y + ch.h - btheme::pixelsize, ch.w, btheme::pixelsize},
+         btheme::editor_outline);
+  // 通道头那一侧写「追踪」（这一行是追踪道自己的头格，不属于任何通道）。
+  r.text(ch.x + 8.0f * btheme::scale, ch.y + (ch.h - float(btheme::font_px)) * 0.5f, L"追踪",
+         btheme::font_px, btheme::chan_text);
+
+  r.push_clip(lane);
+  for (const Tracker &t : a.project.trackers) {
+    const float x0 = time_x(a, a.frame_to_t(int64_t(t.start)));
+    const float x1 = time_x(a, a.frame_to_t(int64_t(t.end)));
+    if (x1 <= lane.x || x0 >= lane.x + lane.w) continue;  // 整段在视野外
+    Color col = tracker_color(t.id);
+    const bool sel = a.track_sel == t.id;
+    const float top = lane.y + 3.0f * btheme::scale;
+    const float h = std::max(4.0f, lane.h - 6.0f * btheme::scale);
+    const float w = std::max(2.0f, x1 - x0);
+    Color fill = col;
+    fill.a = sel ? 150 : 95;
+    r.rect({x0, top, w, h}, fill);
+    // 上下两条边用满不透明的那一版：条带区里「这一段活在哪」靠它一眼看出来。
+    Color edge = col;
+    edge.a = sel ? 255 : 190;
+    r.rect({x0, top, w, btheme::pixelsize}, edge);
+    r.rect({x0, top + h - btheme::pixelsize, w, btheme::pixelsize}, edge);
+    // 两端把手：拖它就是改开始/结束帧。
+    const float hw = std::min(6.0f * btheme::scale, w * 0.5f);
+    r.rect({x0, top, hw, h}, edge);
+    r.rect({x0 + w - hw, top, hw, h}, edge);
+    // ID 字母贴在左端把手右边。
+    r.text(x0 + hw + 3.0f * btheme::scale, top + (h - float(btheme::font_px)) * 0.5f,
+           tracker_label(t.id), btheme::font_px, Color{255, 255, 255, 255});
+  }
+  r.pop_clip();
+}
+
 // ================================================================ 通道头
 static void draw_chan(App &a) {
   Render2D &r = a.r2d;
   r.rect(a.chan, btheme::chan_back);
   const std::vector<TrackRow> &rows = track_rows(a);
-  // 半截在视图上/下缘外的行和条带区一样要被区域裁掉。
-  r.push_clip(a.chan);
+  // 通道行只画在通道行区（a.lanes）里：上面那一格是追踪道的头格（a.track_chan，draw_track_lane
+  // 自己画），半截探进追踪道的行既画不进去也不收事件（set_clip 让 a.blk 把越界的按钮标成 off_clip）。
+  const Rect rows_area{a.chan.x, a.lanes.y, a.chan.w, a.lanes.h};
+  r.push_clip(rows_area);
+  a.blk.set_clip(rows_area);
   for (const TrackRow &row : rows) {
     // 超出轨道数的是「还没有条带占用的空通道」，Blender 照样给它一行名字和图标
     // （channels.cc:30-40 通道恒存在，sequencer_channels_draw.cc:279-294 逐可见行画）。
@@ -899,6 +1006,7 @@ static void draw_chan(App &a) {
       a.blk.add(it);
     }
   }
+  a.blk.clear_clip();
   r.pop_clip();
 }
 
@@ -1324,7 +1432,8 @@ static void menu_btn(App &a, const Rect &area, int id, const std::wstring &text,
   r.rrect(area, rad, hot ? w.inner_sel : w.inner);
   r.rring(area, rad, btheme::pixelsize, w.outline);
   float tw = r.text_width(text, btheme::font_px);
-  r.text(area.x + (area.w - tw) * 0.5f, area.y + (area.h - btheme::font_px) * 0.5f, text,
+  r.text(area.x + (area.w - tw) * 0.5f,
+         area.y + (area.h - float(r.text_height(btheme::font_px))) * 0.5f, text,
          btheme::font_px, hot ? w.text_sel : w.text);
   float s = 3.5f * btheme::scale, cx = area.x + area.w - 0.5f * btheme::u(1.0f),
        cy = area.y + area.h * 0.5f;
@@ -1455,22 +1564,68 @@ static void prop_row(App &a, PropRows &pr, const std::wstring &label, int id, bo
 static void mirror_row(App &a, const PropRows &pr, const Rect &area, const std::wstring &text,
                        int id);
 
-// 内容那一格固定五行（裁决：加高度五行、移到组底部，改字时手不用抬到上面）。
-// 行数不再跟着内容长：格子是有数的界，超过五行的部分裁在框内（but_text 那道 push_clip），
-// 上下键和光标都能走到，只是看不见的那截。
-constexpr int kContentRows = 5;
+// 内容文字框固定三行（裁决：五行 → 三行）。行数不再跟着内容长：格子是有数的界，
+// 超过三行的部分裁在框内，框内自带竖滚动条（ui::but_text）与滚轮滚动（App::edit_scroll），
+// 上下键和光标都能走到。
+constexpr int kContentRows = 3;
 
-// 内容行：占 kContentRows 行的文本框，一行一格高。
-static void content_row(App &a, PropRows &pr, Clip *c) {
+// 内容 = 内容键表（每把键 1 行头 + kContentRows 行文字框）：
+//  - 首条（帧 0，钉死）：内容独立 —— 头上只有「内容」标签 + 「+」（新增下一条键的一颗按钮），
+//    没有「- 帧值 关键帧」（首键的帧不可改、也不可删，那三样对它是多余的）。
+//  - 之后每条：头顶就是「+ - 帧值[ ] 关键帧」四件，下面是它自己的字（每条都能就地加键）。
+// 每条键的框 id 各不相同（kFTextKeyBox + i）；帧值框同理（kFTextKeyFrame + i）。
+static void content_key_row(App &a, PropRows &pr, Clip *c, int i) {
   Render2D &r = a.r2d;
   const float unit = btheme::u(1.0f);
   const bool act = pr.active;
-  Rect rr = pr.row_n(kContentRows);
-  Rect v = pr.split_in(r, rr, L"内容", act ? btheme::panel_text : dim_text());
-  const bool editing = act && a.edit_id == kFTextContent;
-  ui::but_text(r, a.blk, act ? kFTextContent : 0, v, shown_text(a, kFTextContent, c), editing,
-               editing ? &a.edit_ts : nullptr, unit);
-  if (!act) r.rrect(v, btheme::radius(0.2f), inactive_wash());
+  // ---- 头部
+  {
+    Rect rr = pr.row();
+    const Color tc = act ? btheme::panel_text : dim_text();
+    // 标签「内容」只挂在第一条头上（这一组只有这一张表）。
+    Rect v = pr.split_in(r, rr, i == 0 ? L"内容" : L"", tc);
+    const float gap = 0.25f * unit;
+    // 头部这一行的按钮/值框统一占满整行高（与面板其它行一样：行高 = 格子高，
+    // 字在行里上下居中），不再缩小成一枚小方块 —— 那样按钮与字上下留白不一样，看着错位。
+    const float bw = v.h;
+    if (i == 0) {
+      // 首内容：只有「+」。
+      const int id_add = kHitTKeyOp | 0;
+      ui::but_push(r, a.blk, act ? id_add : 0, {v.x, v.y, bw, v.h}, L"+", a.hover == id_add);
+    } else {
+      // 「+ - 帧值[] 关键帧」：每条键都能直接往上加/往下减，不用先滚回首条去按 +。
+      const int id_add = kHitTKeyOp | (i << 2) | 0;
+      const int id_del = kHitTKeyOp | (i << 2) | 1;
+      const int id_cur = kHitTKeyOp | (i << 2) | 2;  // 关键帧：帧值取当前播放头（带内局部帧）
+      ui::but_push(r, a.blk, act ? id_add : 0, {v.x, v.y, bw, v.h}, L"+", a.hover == id_add);
+      ui::but_push(r, a.blk, act ? id_del : 0, {v.x + bw + gap, v.y, bw, v.h}, L"-",
+                   a.hover == id_del);
+      float x = v.x + bw * 2.0f + gap * 2.0f;
+      const float fw = r.text_width(L"帧", btheme::font_px);
+      r.text(x, v.y + (v.h - float(r.text_height(btheme::font_px))) * 0.5f, L"帧",
+             btheme::font_px, tc);
+      x += fw + gap;
+      // 右端「关键帧」按钮：点一下 = 这一条的帧值取当前播放头（条带内局部帧）。
+      const float kw = r.text_width(L"关键帧", btheme::font_px) + 0.5f * unit;
+      const float rx = std::max(x, v.x + v.w - kw);
+      ui::but_push(r, a.blk, act ? id_cur : 0, {rx, v.y, kw, v.h}, L"关键帧", a.hover == id_cur);
+      Rect f{x, v.y, std::max(0.0f, rx - gap - x), v.h};
+      if (f.w > 0.0f) num_cell(a, f, kFTextKeyFrame + i, c, act);
+    }
+    if (!act) r.rrect(v, btheme::radius(0.2f), inactive_wash());
+  }
+  // ---- 这条键的文字框
+  {
+    Rect rr = pr.row_n(kContentRows);
+    Rect v = pr.split_in(r, rr, L"", act ? btheme::panel_text : dim_text());
+    const int id = kFTextKeyBox + i;
+    const bool editing = act && a.edit_id == id;
+    // 只有正在编辑的那一只框吃 edit_scroll（多行超出框高时的内部滚动量）。
+    ui::but_text(r, a.blk, act ? id : 0, v, shown_text(a, id, c), editing,
+                 editing ? &a.edit_ts : nullptr, unit, editing ? a.edit_scroll : 0.0f,
+                 editing && a.edit_sb_drag);
+    if (!act) r.rrect(v, btheme::radius(0.2f), inactive_wash());
+  }
 }
 
 // 一层的色块：整块就是这一层的颜色，点下去开系统的选色框。alpha 为 0 时这层本来就不出
@@ -1562,10 +1717,14 @@ static const PanelSpec kPanelSpecs[kPanelCount] = {
     {L"速度", 1, 0, 0.0f},
     {L"帧范围", 3, 0, 0.0f},
     {L"输出", 4, 0, 0.0f},
-    // 文本：字体 + 字形 + 字号 + 行距 + 三层颜色 + 轮廓宽 + 边距 + 圆度 + 内容。内容是
-    // kContentRows 行的框，排在最下面（改字时手不用抬到上面），所以行数里单独把它列出来。
+    // 文本：字体 + 字形 + 字号 + 行距 + 三层颜色 + 描边宽 + 边距 + 圆度 + 内容键表。
+    // 内容键表的行数是动态的（每条键 = 1 行头部 + kContentRows 行文字框），
+    // 这里只写固定部分，键数那份额外在 panel_rows / panel_gaps 里加。
     // 组与组之间三个间隔：字号前、颜色前、内容前。
-    {L"文本", 2 + 2 + 6 + kContentRows, 0, 3.0f},
+    {L"文本", 2 + 2 + 6, 0, 3.0f},
+    // 追踪（需求自造）：位置 X/Y、直径、开始帧、结束帧。直径与区间之间隔一格 ——
+    // 「圆圈多大」和「它在哪段时间里活着」是两件事，挤在一起看不出分界。
+    {L"追踪", 5, 0, 1.0f},
 };
 
 // 这一组在这一趟出现吗。判据是面板此刻演哪一种（a.panel_kind），不是选中条带的类型：
@@ -1591,6 +1750,12 @@ static int panel_rows(const App &a, int idx) {
   // （properties_strip.py:316-320 只有内容/Wrap Width，rna 只有 font_size 那几档），
   // 所以文字分组不添这两行。
   if (idx == kPXform) return p.rows + (a.panel_kind == kStripText ? 0 : 2);
+  // 文本组的内容键表：每条键 1 行头部 + kContentRows 行文字框（与 draw_props 里的画法一一对应）。
+  if (idx == kPText) {
+    const TextVars &t = text_target(const_cast<App &>(a), props_clip(a));
+    const int n = std::max(1, int(t.keys.size()));
+    return p.rows + n * (1 + kContentRows);
+  }
   if (p.extra_rows == 0) return p.rows;
   bool custom = false;
   fps_label(a, &custom);
@@ -1599,7 +1764,13 @@ static int panel_rows(const App &a, int idx) {
 
 static float panel_gaps(const App &a, int idx) {
   // 变换组多出来的那两行前面还有一格间隔（片段分辨率与位置之间）。
-  return kPanelSpecs[idx].gaps + (idx == kPXform && a.panel_kind != kStripText ? 1.0f : 0.0f);
+  float g = kPanelSpecs[idx].gaps + (idx == kPXform && a.panel_kind != kStripText ? 1.0f : 0.0f);
+  // 内容键表：相邻两条键之间各多一格间隔（n 条键 = n-1 格）。
+  if (idx == kPText) {
+    const TextVars &t = text_target(const_cast<App &>(a), props_clip(a));
+    g += float(std::max(0, int(t.keys.size()) - 1));
+  }
+  return g;
 }
 
 static float panel_h(const App &a, int idx) {
@@ -1624,7 +1795,7 @@ static float props_content_h(const App &a) {
 // 折叠时只留标题那么高，内容不画也不登记命中（点标题展开，对应 Blender 点面板头）。
 // 内容比面板 region 高不再「放不下就退回只画标题」：整页由 draw_props 上下滚，
 // 画和命中都只认 region 里那一段（裁剪框），滚过去才看得见。
-static PropRows begin_panel(App &a, int idx, float &y) {
+static PropRows begin_panel(App &a, int idx, float &y, const wchar_t *title = nullptr) {
   Render2D &r = a.r2d;
   const float pad = 0.25f * btheme::u(1.0f);
   const float header_h = btheme::u(1.25f);
@@ -1634,7 +1805,10 @@ static PropRows begin_panel(App &a, int idx, float &y) {
   Rect area{a.props.x + pad + (a.props_side ? g : 0.0f), y, a.props.w - pad * 2.0f - g, h};
   ui::panel_box(r, area, open);
   Rect header{area.x, area.y, area.w, header_h};
-  ui::panel_header(r, header, kPanelSpecs[idx].title, open, a.hover == (kHitPanel | idx));
+  // 标题可由调用方替换：追踪那一组的标题要带上活动追踪的编号（「追踪 A」），
+  // 编号住在数据里，不是这张常量表能写死的。
+  ui::panel_header(r, header, title ? title : kPanelSpecs[idx].title, open,
+                   a.hover == (kHitPanel | idx));
   ui::Item it;
   it.rect = header;
   it.id = kHitPanel | idx;
@@ -1751,7 +1925,7 @@ static void draw_props(App &a) {
         const float mw = r.text_width(L"镜像", btheme::font_px);
         if (mw > g_label_w) g_label_w = mw;  // 这条也归标签列管
         r.text(lx - mw - 0.25f * unit,
-               first.y + (first.h + second.h - btheme::font_px) * 0.5f, L"镜像",
+               first.y + (first.h + second.h - float(r.text_height(btheme::font_px))) * 0.5f, L"镜像",
                btheme::font_px, pr.active ? btheme::panel_text : dim_text());
         float wx = lx + 0.25f * unit;
         float ww = first.x + first.w - wx;
@@ -1781,14 +1955,42 @@ static void draw_props(App &a) {
       prop_row(a, pr, L"行距", kFTextLineSpacing, true);
       pr.gap();
       color_row(a, pr, L"字色", kFGlyphR, c);
-      color_row(a, pr, L"轮廓色", kFOutlineR, c);
+      color_row(a, pr, L"描边色", kFOutlineR, c);
       // 相对量按原值给：轮廓按行高、边距按画布宽、圆度按盒高的一半（算式都在 text.cpp）。
-      prop_row(a, pr, L"轮廓宽", kFTextOutlineWidth, true);
+      prop_row(a, pr, L"描边宽", kFTextOutlineWidth, true);
       color_row(a, pr, L"方框色", kFBoxR, c);
       prop_row(a, pr, L"边距", kFTextBoxMargin, true);
       prop_row(a, pr, L"圆度", kFTextBoxRoundness, true);
       pr.gap();
-      content_row(a, pr, c);
+      {
+        // 内容键表：每条键一行「+ - 帧[n]」头 + 它自己的 kContentRows 行文字框；
+        // 相邻两条之间隔一格（行数/间隔的账在 panel_rows / panel_gaps，两处必须同账）。
+        TextVars &t = text_target(a, c);
+        if (t.keys.empty()) t.normalize_keys();
+        const int n = int(t.keys.size());
+        for (int i = 0; i < n; ++i) {
+          if (i > 0) pr.gap();
+          content_key_row(a, pr, c, i);
+        }
+      }
+    }
+  }
+  // ---- 追踪（需求自造，规格见 追踪设计.md）------------------------------------------
+  // 位置紧跟「文本」之后（需求：放在视频/文本右边）。整组的作用对象是 a.track_sel 指着
+  // 的那条追踪，不是选中条带 —— 所以它的 active 看的是「有没有选中追踪」。
+  {
+    Tracker *t = props_tracker(a);
+    std::wstring title = L"追踪";
+    if (t) title += L" " + tracker_label(t->id);
+    PropRows pr = begin_panel(a, kPTrack, y, title.c_str());
+    pr.active = PropRows::Active(t != nullptr);
+    if (pr.rows) {
+      prop_row(a, pr, L"位置 X", kFTrackX, false);
+      prop_row(a, pr, L"位置 Y", kFTrackY, false);
+      prop_row(a, pr, L"直径", kFTrackDiam, false);
+      pr.gap();
+      prop_row(a, pr, L"开始帧", kFTrackStart, false);
+      prop_row(a, pr, L"结束帧", kFTrackEnd, false);
     }
   }
   // ---- 裁切（STRIP_PT_adjust_crop，properties_strip.py:116-137；DEFAULT_CLOSED）
@@ -1883,7 +2085,8 @@ static void draw_status(App &a) {
   if (a.status.h <= 0) return;
   r.rect(a.status, btheme::topbar);
   const float unit = btheme::u(1.0f);
-  r.text(a.status.x + 0.25f * unit, a.status.y + (a.status.h - btheme::font_px) * 0.5f,
+  r.text(a.status.x + 0.25f * unit,
+         a.status.y + (a.status.h - float(r.text_height(btheme::font_px))) * 0.5f,
          a.status_text, btheme::font_px, btheme::wcol_menu.text);
   if (a.exporter.running()) {
     // 进度条：Blender 的状态条右侧那一条（workspacer 的 job 进度）。宽度按 8 个控件单位。
@@ -1897,7 +2100,8 @@ static void draw_status(App &a) {
     wchar_t buf[32];
     swprintf(buf, 32, L"%.0f%%", p * 100.0);
     float tw = r.text_width(buf, btheme::font_px);
-    r.text(slot.x - tw - 0.25f * unit, a.status.y + (a.status.h - btheme::font_px) * 0.5f, buf,
+    r.text(slot.x - tw - 0.25f * unit,
+           a.status.y + (a.status.h - float(r.text_height(btheme::font_px))) * 0.5f, buf,
            btheme::font_px, btheme::wcol_menu.text_sel);
   }
 }
@@ -1931,6 +2135,9 @@ void draw(App &a) {
   draw_scrub(a);
   draw_chan(a);
   draw_lanes(a);
+  // 追踪道是 lanes 正上方的独立一行（a.track_lane / a.track_chan），自己带底和头格；
+  // 滚动条占最右侧独立一列（layout 已让出宽度），仍最后画（操作手柄压在最上面）。
+  draw_track_lane(a);
   draw_scrollbar(a);
   draw_props(a);
   // 属性面板与主区之间的竖分界线：和 a.split 那条横线同一个 editor_border，悬停/拖动时

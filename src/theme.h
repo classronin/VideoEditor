@@ -17,11 +17,11 @@ namespace btheme {
 //   scale_factor = U.dpi / 72  ->  UI_SCALE_FAC
 //   widget_unit  = round(18 * scale_factor) + 2 * pixelsize   // 100% 时 = 20
 // Blender 默认字号三档都是 11.0 点（UI_interface_c.hh:426/429/432），点 -> 像素按 U.dpi/72；
-// 按需求整档提到 12 号 —— 全界面只有 font_pt 这一个字号旋钮，改它 = 改所有文字。
+// 按需求整档提到 16 号 —— 全界面只有 font_pt 这一个字号旋钮，改它 = 改所有文字。
 inline float scale = 1.0f;          // UI_SCALE_FAC
 inline float pixelsize = 1.0f;      // U.pixelsize
 inline int widget_unit = 20;        // UI_UNIT_X == UI_UNIT_Y
-inline constexpr float font_pt = 12.0f;
+inline constexpr float font_pt = 16.0f;
 inline int font_px = int(font_pt);  // @ U.dpi=72 时点 == 像素
 inline void set_dpi(int system_dpi, float ui_scale = 1.0f) {
   float dpi = float(system_dpi) * ui_scale * (72.0f / 96.0f);

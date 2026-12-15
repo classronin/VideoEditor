@@ -33,6 +33,7 @@ namespace app {
 // 按下之后的那些中间量（起点、按下时刻的快照、换算系数、抓取范围）全部住在手势里，
 // 不在这里摊成一排字段。定义与全部分支见 gesture.h / gesture.cpp。
 struct Gesture;
+struct TrackerDrag;
 
 // ---------------------------------------------------------------- 区域标脏位
 // Blender 的重绘粒度是 region（ED_region_tag_redraw）；没有 notifier 命中就不重绘。
@@ -101,6 +102,13 @@ enum MenuId : int {
   kMSpeed,          // ffmpeg.ffmpeg_preset「编码速度」的枚举下拉（RNA 的三项）
   kMAudio,          // ffmpeg.audio_codec 的枚举下拉（需求留的两项：AAC / No Audio）
   kMContext,        // SEQUENCER_MT_context_menu（时间线右键）
+  // 预览区右键：与时间线右键分开。理由是落点不同、「添加追踪」在时间线上没有落点语义
+  // （追踪不在通道里，它有自己的道），硬塞进同一个菜单只会让两边都别扭。
+  kMContextViewport,
+  // 条带右键的「连接追踪 ▸」二级菜单：列全部追踪 + 断开。
+  kMTrackerConnect,
+  // 追踪段右键（时间线那条追踪道上）。
+  kMTrackSeg,
   kMPropKey,        // 属性行右键的关键帧条目
   kMRetiming,       // SEQUENCER_MT_retiming（I 键）
   kMDefault,        // 顶栏「默认」：保存启动默认 / 恢复启动默认
@@ -124,7 +132,9 @@ constexpr int kHitCmd = 0x0010000,     // | Cmd
             kHitLock = 0x0090000,      // | Field —— 位置XY/缩放XY 行上的成对锁定按钮（值 = 这一行的 Field）
             // 作者面板的整块：它只是「别让悬停落到面板底下的控件上」的一条命中的影子，
             // 左键在 a.blk.hit 之前就被面板自己接走了（main.cpp 的 on_lbutton_down）。
-            kHitAuthor = 0x00A0000;
+            kHitAuthor = 0x00A0000,
+            // 文本内容键表每行头部的 + / - 按钮：| (键下标 << 2) | 动作（0=+，1=-）。
+            kHitTKeyOp = 0x00B0000;
 
 // 上面那张码表的解码：谁造这个 id（draw.cpp 的控件）、谁拆它（main.cpp 的左键、ops.cpp 的右键），
 // 用的都是同一对读法 —— 所以它跟着码表放在这里，不属于某一个 .cpp。
@@ -151,7 +161,11 @@ enum ScrollZone : int {
 // 文本排在枚举末尾而不是插在中间：panel_open[] 在设置文件里按**下标**存，插进来会把老
 // 用户的折叠状态错位。画在哪一组之后由 draw_props 的调用顺序决定，与这里的号无关。
 enum PanelId : int {
-  kPFormat = 0, kPXform, kPCrop, kPSpeed, kPRange, kPOutput, kPText, kPanelCount
+  kPFormat = 0, kPXform, kPCrop, kPSpeed, kPRange, kPOutput, kPText,
+  // 追踪（需求自造，见 追踪设计.md）：排在「文本」之后，理由同上 —— 加在末尾，
+  // 老用户的折叠状态不错位；画在哪一组之后由 draw_props 的调用顺序决定。
+  kPTrack,
+  kPanelCount
 };
 
 // ---------------------------------------------------------------- 命令 id
@@ -160,7 +174,13 @@ enum Cmd : int {
   kCmdNone = 0x100,
   // 文件（TOPBAR_MT_file 里只剩需求要的两个：打开、导出）
   kCmdImport, kCmdExport, kCmdQuit,
-  // 顶栏「默认」下拉：只剩恢复启动默认；保存默认在关闭 exe 时自动做（settings_save）
+  // 顶栏「文件」下拉的「保存」（Ctrl+S）：把当前工程的条带/追踪/格式写成 .vse。
+  // 与 settings（启动默认：面板位置、锁的状态）是两件事，别混。
+  kCmdFileSave,
+  // 顶栏「文件」下拉的「打开工程」：用户在程序里主动点，选一个 .ve 读回内存。
+  // 入口只有这一处 —— 不来自命令行参数，也不来自系统「打开方式」，见 main.cpp 启动段。
+  kCmdFileOpenProject,
+  // 顶栏「文件」下拉：恢复启动默认；保存默认在关闭 exe 时自动做（settings_save）
   kCmdSettingsReset,
   // 顶栏「下载」：先查 PATH / 主程序同目录，再决定报一句还是开跑（ffmpegget.cpp）
   kCmdFFmpegCheck, kCmdFFmpegDownload,
@@ -232,6 +252,14 @@ enum Cmd : int {
   kCmdColorGlyph, kCmdColorOutline, kCmdColorBox,
   // 「字体」下拉：家族是枚举出来的，条目数不写死，所以 id 从这个基数往上排。
   kCmdFontFirst = 0x800,
+  // ---- 追踪（需求自造，见 追踪设计.md）
+  kCmdAddTracker,     // 画面右键「添加追踪」
+  kCmdTrackerDetach,  // 连接追踪 ▸ 断开追踪
+  kCmdTrackerDelete,  // 追踪段右键「删除追踪」
+  // 二级菜单「连接追踪 ▸」的每一项 = 这个基数 + 追踪下标（下标就是 Tracker::id）。
+  // 基数是 0x2000 而不是接着 0x800：字体名单也是「基数 + 行号」，家族数由机器字体表决定，
+  // 一旦超过 0x100 项就会撞上 0x900 —— 两个动态表各占一段高位，谁也不许猜对方多长。
+  kCmdTrackerFirst = 0x2000,
 };
 
 // ---------------------------------------------------------------- 数值属性 id
@@ -281,17 +309,41 @@ enum Field : int {
   kFGlyphR, kFGlyphG, kFGlyphB, kFGlyphA,
   kFOutlineR, kFOutlineG, kFOutlineB, kFOutlineA,
   kFBoxR, kFBoxG, kFBoxB, kFBoxA,
+  // ---- 追踪（需求自造，见 追踪设计.md）。排在最后，不进 kFOfsX..kFStripResY 那条
+  // 可动画区间：追踪没有关键帧（它靠增量改写别人，没有历史可回溯）。
+  kFTrackX, kFTrackY, kFTrackDiam, kFTrackStart, kFTrackEnd,
 };
+
+// 文本内容键表的动态 Field id：键数由数据决定，不能每个键占一个枚举项，所以按「基数 +
+// 键下标」排两段高位（避开 Field 枚举区间与 hit 的高位段，仍在 16 位内）：
+//   kFTextKeyFrame + i : 第 i 条内容键的帧（数值框，首条锁在 0 不画帧值框）
+//   kFTextKeyBox   + i : 第 i 条内容键的文字框（字符串行，编辑态用它当 edit_id）
+// 每条键的控件 id 唯一 ⇒ blk.find(edit_item_id) 找得到正在编辑的那一只框。
+constexpr int kTextKeyMax = 32;
+constexpr int kFTextKeyFrame = 0x1A00;
+constexpr int kFTextKeyBox = 0x1B00;
+inline bool is_text_key_frame_field(int id) {
+  return id >= kFTextKeyFrame && id < kFTextKeyFrame + kTextKeyMax;
+}
+inline bool is_text_key_box(int id) {
+  return id >= kFTextKeyBox && id < kFTextKeyBox + kTextKeyMax;
+}
+inline int text_key_field_index(int id) {
+  return id >= kFTextKeyBox ? id - kFTextKeyBox : id - kFTextKeyFrame;
+}
 
 // Field 里属于「点一下就翻转」的布尔项（数值拖动/文本输入那条路对它们没意义）。
 inline bool is_bool_field(int id) { return id >= kFFlipX && id <= kFTextItalic; }
 // 文本带才答的行（内容 + 数值 + 颜色）。别的条带类型的对象里没有这份数据，
 // prop_apply 遇到它们就原样退回：一个字都不改，状态条说为什么。
 inline bool is_text_field(int id) { return id >= kFTextContent && id <= kFBoxA; }
-// 字符串行：缓冲区是内容本身，不是待 wcstod 的数字。
-inline bool is_string_field(int id) { return id == kFTextContent; }
+// 字符串行：缓冲区是内容本身，不是待 wcstod 的数字（含每条内容键的文字框）。
+inline bool is_string_field(int id) { return id == kFTextContent || is_text_key_box(id); }
 // 十二格颜色（三层 × 四通道）：id 连着排，行列由下面两个函数算，读写和画色块共用同一份换算。
 inline bool is_color_field(int id) { return id >= kFGlyphR && id <= kFBoxA; }
+// 追踪那五行（位置 XY / 直径 / 开始帧 / 结束帧）。它们读写的是 a.track_sel 指着的那条
+// 追踪，不是 props_clip —— 追踪不是片段，所以 prop_value/prop_apply 里这两个口要先分叉。
+inline bool is_track_field(int id) { return id >= kFTrackX && id <= kFTrackEnd; }
 // 文本那三层颜色的数组：0 字形 / 1 轮廓 / 2 方框。下标在 Cmd（kCmdColorGlyph…）和
 // Field（kFGlyphR…）两头都是这个顺序，所以它只在这里定义一次。
 inline float *text_layer(TextVars &t, int layer) {
@@ -384,6 +436,13 @@ struct ModalState {
   size_t grab_key = 0;
 };
 
+// 输入框撤消栈的一步：整串 + 光标/选区。内容框最长也就几十字，存整串比记差分少一半出错面。
+struct EditStep {
+  std::wstring text;
+  int caret = 0;
+  int sel = 0;
+};
+
 struct App {
   HWND hwnd = nullptr;
   Render2D r2d;
@@ -445,6 +504,9 @@ struct App {
 
   // region 矩形（layout 计算）
   Rect topbar, viewport, split, chan, scrub, lanes, tl_area;
+  // 追踪道自己的那一行（条带区正上方，1 个通道行高）与通道头那一格：layout 分配的实矩形，
+  // 不是叠在通道行上的浮层。lanes 是通道行区（在它下面），两者不重叠。
+  Rect track_lane, track_chan;
   Rect props, status;
 
   // ui 层
@@ -470,19 +532,36 @@ struct App {
   // 也能用方向键移动，所以不再需要一个专门的「还没动过」标志。
   // 数值框和通道重命名框共用这一份：同一时刻只有一个框在输入。
   ui::TextSel edit_ts;
+  // 多行内容文字框的内部纵向滚动量（像素）：框里已经向上滚走多少。只有正在编辑的那只
+  // 字符串框（line_h > 0）用它 —— 行数顶出框高时滚轮滚它、框内画竖滚动条；进出编辑态归 0。
+  float edit_scroll = 0.0f;
+  // 正按着多行框内滚动条的滑块拖（同左侧面板 PropsScroll）：edit_sb_y 是上一格指针 y，
+  // 拖动量按 dy 1:1 加进 edit_scroll；按下态滑块提亮（ui::but_text 的 sb_drag）。
+  bool edit_sb_drag = false;
+  float edit_sb_y = 0.0f;
   // >= 0：左键按在输入框里没松开，正从 anchor 这个字符边界往外拖选区。
   int edit_anchor = -1;
   int rename_track = -1;         // 正在重命名的轨道下标（SEQ_OT_rename_channel）
   std::wstring rename_text;
+  // 输入框自己的撤消/重做栈：只服务「正在输入的那一格」，进/离开输入态即清空
+  // （输入态之外的撤消归工程级 undo_push，两条栈不互相跨越）。
+  // 连续敲字并成一步（edit_coalesce），退格/删除/粘贴/剪切各成一步。
+  std::vector<EditStep> edit_undo;
+  std::vector<EditStep> edit_redo;
+  bool edit_coalesce = false;
   // 面板每一组标题左边那颗小三角：true=展开、false=只留标题。Blender 的裁切面板写的是
   // bl_options = {'DEFAULT_CLOSED'}（properties_strip.py:118），但需求把「裁切：左/右/顶/底」
   // 列成左侧必须有的一块内容，折叠起来等于没有，所以这里默认展开。
   // 关掉 exe 时这份状态会进设置文件的 panel 行（见 settings_save）。
-  bool panel_open[kPanelCount] = {true, true, true, true, true, true, true};
+  bool panel_open[kPanelCount] = {true, true, true, true, true, true, true, true};
   // 面板此刻演的是哪一种（kStripText 或别的）。亮的那颗按钮、哪几组出现、文本行落到哪份
   // TextVars 三处都只读这一格。写它的是两笔：种类按钮按下去无条件换，选中一条带时选中也
   // 把它写成那条带的种类 —— 两个来源写的是同一个意思，不是同一个值存两处。
   int panel_kind = kStripMovie;
+  // 面板「追踪」那一组演的是哪一条追踪（project.trackers 的下标 = Tracker::id）。
+  // -1 = 没选中：那一组置灰。写它的只有两处：点追踪道上的段、点预览里的圆圈 ——
+  // 两个入口说的是同一件事，所以只有这一格，不另存一份「活动追踪」。
+  int track_sel = -1;
   // 文本参数的模板：面板演文本这一种、而选中的又不是文本带时，文本那几行写的就是这一份；
   // 新建的文本带从它抄起（见 ops.cpp 的 add_text）。它是默认值而不是工程数据，所以不进
   // 撤消快照，但关 exe 时进设置文件的 text 行（见 settings.cpp），活得过重启。
@@ -527,6 +606,9 @@ struct App {
 
   uint32_t dirty = kRegionAll;
   std::wstring status_text = L"Ctrl+O 导入视频，或把视频文件拖进窗口";
+  // 当前工程的落点（.vse 的完整路径）。空 = 还没存过 ⇒ 下一次「保存」先弹对话框。
+  // 只存路径，不存「有没有未保存改动」：本工程的动作都走 undo_push，一步一存的机会在后面。
+  std::wstring project_path;
 
   // 自动化验证
   std::wstring shot_path;
@@ -622,9 +704,12 @@ Rect clip_base_rect(const App &a, const Clip &c, const Rect &box);
 // 文本问排版器。定画面尺寸、摆取景框四角、把裁切量换成纹素坐标三处都读这里 —— 源尺寸在
 // 别处再算一遍就是两个所有者，会出现「框和画各走各的」。
 void clip_source_size(const App &a, const Clip &c, int *w, int *h);
+// 条带在时间线帧 timeline_frame 下的局部帧（0 = 条带左缘）：文本内容键唯一的求值坐标。
+double clip_local_frame(const App &a, const Clip &c, int64_t timeline_frame);
 // 同一个答案的「无 App 版」：导出那边手里只有 Project（export.cpp 的 build_layer），
 // 它的 sw/sh 必须和预览出自同一句。clip_source_size 就是这份实现加一个 fmt.width。
-void clip_size(const Clip &c, int fmt_width, int *w, int *h);
+// local_frame = 条带内局部帧（0 = 条带左缘）：文本内容键按它求值（离散阶梯）。
+void clip_size(const Clip &c, int fmt_width, double local_frame, int *w, int *h);
 // 1 输出像素在屏幕上占多少像素，横竖各一个（画面上那两行位移的单位是「格式面板的分辨率」）。
 // 预览里画画面、算取景框四角、把鼠标拖动换成位移三处都读它，所以只有这一个算法。
 struct ScreenPx {
@@ -681,6 +766,37 @@ void add_to_selection(App &a, int64_t id);
 void toggle_selection(App &a, int64_t id);
 void clear_selection(App &a);
 
+// ---- 追踪（需求自造，规格见 追踪设计.md）------------------------------------------
+// 编号：0 基下标 → "A"、"B"…"Z"、"AA"、"AB"…（Excel 列式，删了 A 之后新建还是 A）。
+std::wstring tracker_label(int id);
+// 圆圈描边色：固定 8 色轮转，绕开取景框那个绿（0x4da84d），免得圆圈和取景框混。
+Color tracker_color(int id);
+// 按 id 找（id 就是 project.trackers 的下标，增删会重排，所以只在下标有效时用）。
+Tracker *find_tracker(App &a, int id);
+// 面板「追踪」那一组演的那条：a.track_sel 指着谁就是谁，越界 = nullptr（整组置灰）。
+Tracker *props_tracker(App &a);
+// 播放头落在它的区间里（半开区间 [start,end)）—— 拖它才带动子片段。
+bool tracker_active(const App &a, const Tracker &t);
+// 追踪在某一帧的位置：有曲线就求值，没曲线读标量。画圆圈、面板读数、拖动起点读同一处 ——
+// 面板显示的数必须就是画面上那个圈的中心，否则「在帧上确定」就是一句空话。
+void tracker_pos_at(const App &a, const Tracker &t, int64_t frame, double *x, double *y);
+// 时间线上那条「追踪道」：layout 分配的独立一行（条带区正上方，1 个通道行高），
+// 通道行在它下面排 —— 真占位，不盖任何通道（需求：做实体，不做浮层技术债）。
+Rect track_lane_rect(const App &a);
+Rect track_lane_chan(const App &a);
+// 圆圈在屏幕上的中心与半径。画（draw.cpp）与命中（tracker_press）读同一处，
+// 免得「圈跟着手走、画不跟着圈走」。半径 = 直径/2 × 屏幕缩放（画布像素 → 屏幕像素）。
+void tracker_circle(const App &a, const Tracker &t, const Rect &box, float *cx, float *cy,
+                    float *r);
+// 新建一条：区间从播放头起 3 秒，圆圈落画面中心，直径 60，编号取最小空号。
+void add_tracker(App &a);
+// 把选中的片段连到 track_id 上（-1 = 断开）。一次调用 = 一步撤消。
+void connect_tracker(App &a, int track_id);
+// 删除追踪：先把连着它的条带解绑（ofs 已经是最终值，什么都不用结算），再摘掉它。
+void tracker_delete(App &a, int track_id);
+// 预览里按下：命中圈边 = 改直径，命中圈内 = 移位置，都没命中 = nullptr。
+TrackerDrag *tracker_press(App &a, float fx, float fy);
+
 // ---- 变速键的选择（Blender 的 Editing::retiming_selection，全局一份）----
 bool retiming_keys_are_selected(const App &a);
 bool retiming_key_is_selected(const App &a, int64_t clip_id, size_t key);
@@ -731,6 +847,20 @@ TextVars &text_target(App &a, Clip *c);
 std::wstring prop_string(App &a, Clip *c);
 // 内容那一行的写入口，和 prop_string 成对（prop_apply 收 double，装不下宽字符串）。
 void text_content_set(App &a, const std::wstring &s);
+// ---- 文本内容键（TextVars::keys）：面板每个键一行「+ - 帧[n]」+ 它自己的文字框 ----
+// 读第 index 条键的字（index 越界夹回合法范围）。面板文字框的 prop_text 和编辑态都走它。
+std::wstring text_key_content(App &a, Clip *c, int index);
+// 写第 index 条键的字（提交编辑框用）；空串合法。
+void text_key_set_content(App &a, Clip *c, int index, const std::wstring &s);
+// 第 index 行的 + / -：op 0 = 在当前帧（无条带时末键 +5 帧）插一条复制当前内容的键；
+// op 1 = 删这一条（首条不可删；要「从某帧起才有字」改首条帧即可）。
+void text_key_op(App &a, int index, int op);
+// 改第 index 条键的帧（首条锁在 0；撞到已有键的帧则拒绝并提示），返回这条键的新下标。
+int text_key_set_frame(App &a, Clip *c, int index, double frame);
+// 多行内容文字框（正在编辑的字符串框）的内部滚动：滚轮滚它（返回 true = 这一格归它），
+// 光标动后把滚动量夹回合法范围并把光标所在行滚进可见区。
+bool edit_scroll_wheel(App &a, float fx, float fy, int dir);
+void edit_scroll_sync(App &a);
 // 改一个属性。pair = 是否遵守 XY 成对锁定：预览里拖取景框是二维操作，两轴由调用方
 // 自己写对，所以它传 false；面板输入框/滑块拖拽传 true（默认）。
 bool prop_apply(App &a, int id, Clip *c, double v, bool pair = true);
@@ -812,6 +942,19 @@ void run_cmd(App &a, int cmd);
 const wchar_t *cmd_name(int cmd);
 const wchar_t *cmd_keys(int cmd);  // 菜单右侧的快捷键提示（km_* 的修饰键顺序）
 void build_menus(App &a);
+// 工程存档的目标路径（.ve）：第一条导入视频的目录 + 原名，存在则 -VE<n>。
+// 与导出同一套命名规则，实现和 split_ve_slot 一起在 ops.cpp。
+std::wstring project_target_path(const App &a);
+// 把当前工程写成 .ve（save.cpp）。path 空 ⇒ 用 project_target_path 现算一个，
+// 也就是「存一份新的」，从不覆盖前一份。写成功才记进 a.project_path。
+bool save_project(App &a, const std::wstring &path, std::wstring *err);
+// 读回一份 .ve（文件关联双击、拖到 exe 上、命令行给路径都走这里）。
+// 先整体读进临时工程，校验通过才替换 a.project —— 坏文件不会留下半个工程。
+// info 不落盘，这里按 source_path 重新问 MediaCache；找不到的素材留着并报数。
+bool load_project(App &a, const std::wstring &path, std::wstring *err);
+// 后缀是不是工程存档（.ve，不分大小写）。拖放和「打开」都用它分流：是工程就走
+// load_project，别把它当媒体交给解码器去探。
+bool is_project_path(const std::wstring &path);
 void open_menu(App &a, int menu, float x, float y);
 // 右键的一击：窗口过程只交出坐标，「开哪一个菜单」由认出这一点的对象自己报（ops.cpp）。
 void on_rbutton_down(App &a, float fx, float fy);
@@ -828,6 +971,7 @@ std::wstring crf_label(int crf);   // 行上的当前值：有名用名，无名
 void set_speed(App &a, int preset);   // ffmpeg_preset：最低 11 / 良好 10 / 实时 12
 void set_audio(App &a, bool none);    // audio_codec：false = AAC，true = NONE
 void open_dialog(App &a);
+void open_project_dialog(App &a);  // 选一个 .ve 读回内存（load_project）
 void export_now(App &a);  // 名字自动排：第一只导入视频的原名 + "-VE<n>.mp4"
 void start_export(App &a, const std::wstring &path);
 void commit_edit(App &a, bool apply);

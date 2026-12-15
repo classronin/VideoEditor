@@ -198,4 +198,36 @@ struct FramingDrag : Gesture {
 // 也在框里，把手优先，否则永远抓不到缩放）。没命中返回 nullptr。
 FramingDrag *framing_press(App &a, float fx, float fy);
 
+// ---- 追踪圆圈（需求自造，见 追踪设计.md）------------------------------------------
+// 按下命中分两档：圈边（±5px）= 改直径；圈内 = 移位置。移动时如果播放头落在它的区间里，
+// 位移量还要按「按下时的子片段 ofs + Δ」写进所有连着它的片段 —— 所以这里要把那些子片段的
+// 原始 ofs 一起抄下来（每个 MOUSEMOVE 从快照重算，不累加，和 FramingDrag 同一个规矩）。
+struct TrackerDrag : Gesture {
+  int track_id = -1;
+  double ofs0x = 0.0, ofs0y = 0.0;
+  double diam0 = 60.0;
+  float cxs = 0.0f, cys = 0.0f;  // 按下时圆圈中心的屏幕像素
+  float r0 = 0.0f;               // 按下时圆圈的屏幕半径
+  bool by_edge = false;          // 圈边 = 改直径，圈内 = 移位置
+  bool follow = false;           // 按下时播放头就在区间内 ⇒ 这一趟要带着子片段走
+  std::vector<std::pair<int64_t, std::pair<double, double>>> child0;  // 子片段按下时的 ofs
+  bool always_follow() const override { return true; }
+  void drag(App &a, float fx, float fy) override;
+  void up(App &a) override;
+};
+TrackerDrag *tracker_press(App &a, float fx, float fy);
+
+// 时间线「追踪道」上那一段的拖动。三种握法：左端改开始帧、右端改结束帧、段内整体平移
+// （长度不变）。按下时的两端存在这里，每个 MOUSEMOVE 从它们重算，不累加。
+struct TrackerSegDrag : Gesture {
+  int track_id = -1;
+  int mode = 0;  // 0 = 平移，1 = 左端，2 = 右端
+  int start0 = 0, end0 = 0;
+  double t0 = 0.0;  // 按下时指针所在的时刻
+  bool always_follow() const override { return true; }
+  void drag(App &a, float fx, float fy) override;
+  void up(App &a) override;
+};
+TrackerSegDrag *tracker_lane_press(App &a, float fx, float fy);
+
 }  // namespace app

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "ffmpegget.h"
+#include "db.h"
 #include "gesture.h"
 #include "media.h"
 #include "settings.h"
@@ -314,21 +315,193 @@ void edit_set_caret(App &a, int pos, bool select) {
   pos = std::clamp(pos, 0, len);
   a.edit_ts.caret = pos;
   if (!select) a.edit_ts.sel = pos;
+  a.edit_coalesce = false;  // 光标一动，手上这一串敲字就不再并进同一步
   if (trace_fp) {
     wchar_t b[64];
     swprintf(b, 64, L"txt-sel id=%d caret=%d sel=%d len=%d", edit_item_id(a), a.edit_ts.caret,
              a.edit_ts.sel, len);
     trace(b);
   }
+  edit_scroll_sync(a);  // 光标换行时把多行框滚到看得见光标的那一行
   a.dirty = kRegionAll;
 }
 
-// 指针落在框内哪两个字符之间：取最近的那个边界，框外的自然夹到串首/串尾。
+// ---------------------------------------------------------------- 输入框：撤消 / 剪贴板
+//
+// Windows 文本框的四条键盘契约补在这里：Ctrl+A 全选、Ctrl+C/X/V、Ctrl+Z 撤消、Ctrl+Y
+// （或 Ctrl+Shift+Z）重做。撤消栈只覆盖「正在输入的这一格」，进出输入态即清空 ——
+// 输入态之外的撤消仍归工程级 undo_push，两条栈各管一段，不互相跨越（逻辑.md：单一所有者）。
+//
+// 步子粒度按 Windows 的直觉：连续敲字并成一步，光标一挪/一退格/一粘贴就断开。
+
+constexpr size_t kEditUndoMax = 64;
+
+void edit_step_push(App &a) {
+  a.edit_undo.push_back(EditStep{edit_buf(a), a.edit_ts.caret, a.edit_ts.sel});
+  if (a.edit_undo.size() > kEditUndoMax) a.edit_undo.erase(a.edit_undo.begin());
+  a.edit_redo.clear();  // 新动作砍掉重做分支（所有编辑器一致）
+}
+
+void edit_step_apply(App &a, const EditStep &s) {
+  std::wstring &t = edit_buf(a);
+  t = s.text;
+  const int len = int(t.size());
+  a.edit_ts.caret = std::clamp(s.caret, 0, len);
+  a.edit_ts.sel = std::clamp(s.sel, 0, len);
+  a.edit_coalesce = false;  // 撤消/重做之后的下一次敲字另起一步
+  a.dirty = kRegionAll;
+}
+
+void edit_undo_step(App &a) {
+  if (a.edit_undo.empty()) return;
+  const EditStep cur{edit_buf(a), a.edit_ts.caret, a.edit_ts.sel};
+  const EditStep s = a.edit_undo.back();
+  a.edit_undo.pop_back();
+  a.edit_redo.push_back(cur);
+  edit_step_apply(a, s);
+  if (trace_fp) trace(L"txt-undo");
+}
+
+void edit_redo_step(App &a) {
+  if (a.edit_redo.empty()) return;
+  const EditStep cur{edit_buf(a), a.edit_ts.caret, a.edit_ts.sel};
+  const EditStep s = a.edit_redo.back();
+  a.edit_redo.pop_back();
+  a.edit_undo.push_back(cur);
+  edit_step_apply(a, s);
+  if (trace_fp) trace(L"txt-redo");
+}
+
+// 进出输入态：栈归零（上一条带的撤消不能落到这一条上）。
+void edit_stack_reset(App &a) {
+  a.edit_undo.clear();
+  a.edit_redo.clear();
+  a.edit_coalesce = false;
+}
+
+std::wstring clip_get_text() {
+  std::wstring out;
+  if (!OpenClipboard(nullptr)) return out;
+  if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+    if (const wchar_t *p = static_cast<const wchar_t *>(GlobalLock(h))) {
+      out = p;
+      GlobalUnlock(h);
+    }
+  }
+  CloseClipboard();
+  return out;
+}
+
+bool clip_set_text(const std::wstring &s) {
+  if (s.empty()) return false;  // 空串不占剪贴板（Windows 文本框也不清空）
+  if (!OpenClipboard(nullptr)) return false;
+  EmptyClipboard();
+  bool ok = false;
+  if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (s.size() + 1) * sizeof(wchar_t))) {
+    if (void *p = GlobalLock(h)) {
+      memcpy(p, s.c_str(), (s.size() + 1) * sizeof(wchar_t));
+      GlobalUnlock(h);
+      ok = SetClipboardData(CF_UNICODETEXT, h) != nullptr;
+    }
+    if (!ok) GlobalFree(h);  // 交接成功时这块内存归系统，不能再释放
+  }
+  CloseClipboard();
+  return ok;
+}
+
+// 把一段外来文本按这一格的规则筛进去：换行只有内容框收；数值框只收数字/. /-
+// （小数点一个、负号只在串首、上限 16 格），通道名上限 64 格 —— 和 edit_char 同一条规则表。
+// 一个字节都落不进去就原样退回（不把选区删掉）。
+bool edit_insert(App &a, const std::wstring &raw) {
+  std::wstring in;
+  in.reserve(raw.size());
+  for (wchar_t c : raw) {
+    if (c == L'\r') continue;
+    if (c == L'\t') c = L' ';
+    if (c == L'\n' && !is_string_field(a.edit_id)) {
+      in.push_back(L' ');
+      continue;
+    }
+    if (c < 0x20 && c != L'\n') continue;
+    if (c == 0x7f) continue;
+    in.push_back(c);
+  }
+  std::wstring &t = edit_buf(a);
+  int lo, hi;
+  edit_bounds(a, lo, hi);
+  const bool numeric = a.rename_track < 0 && !is_string_field(a.edit_id);
+
+  std::wstring cand = t;
+  cand.erase(size_t(lo), size_t(hi - lo));
+  int caret = lo, put = 0;
+  for (wchar_t c : in) {
+    if (numeric) {
+      if (c == L',') c = L'.';
+      const bool digit = c >= L'0' && c <= L'9';
+      if (c == L'.' && cand.find(L'.') != std::wstring::npos) continue;
+      if (c == L'-' && (caret != 0 || cand.find(L'-') != std::wstring::npos)) continue;
+      if (!(digit || c == L'.' || c == L'-')) continue;
+      if (cand.size() >= 16) break;
+    } else if (a.rename_track >= 0 && cand.size() >= 64) {
+      break;
+    }
+    cand.insert(size_t(caret), 1, c);
+    ++caret;
+    ++put;
+  }
+  if (put == 0) return false;
+
+  edit_step_push(a);
+  t = cand;
+  a.edit_ts.caret = a.edit_ts.sel = caret;
+  a.edit_coalesce = false;
+  if (trace_fp) {
+    wchar_t b[96];
+    swprintf(b, 96, L"txt-paste id=%d caret=%d put=%d", edit_item_id(a), caret, put);
+    trace(b);
+  }
+  a.dirty = kRegionAll;
+  return true;
+}
+
+void edit_copy(App &a) {
+  int lo, hi;
+  edit_bounds(a, lo, hi);
+  if (hi <= lo) return;
+  clip_set_text(edit_buf(a).substr(size_t(lo), size_t(hi - lo)));
+  if (trace_fp) {
+    wchar_t b[64];
+    swprintf(b, 64, L"txt-copy id=%d n=%d", edit_item_id(a), hi - lo);
+    trace(b);
+  }
+}
+
+void edit_cut(App &a) {
+  int lo, hi;
+  edit_bounds(a, lo, hi);
+  if (hi <= lo) return;
+  std::wstring &t = edit_buf(a);
+  clip_set_text(t.substr(size_t(lo), size_t(hi - lo)));
+  edit_step_push(a);
+  t.erase(size_t(lo), size_t(hi - lo));
+  a.edit_ts.caret = a.edit_ts.sel = lo;
+  a.edit_coalesce = false;
+  if (trace_fp) trace(L"txt-cut");
+  a.dirty = kRegionAll;
+}
+
+void edit_select_all(App &a) {
+  a.edit_ts.caret = 0;
+  a.edit_ts.sel = int(edit_buf(a).size());
+  a.edit_coalesce = false;
+  if (trace_fp) trace(L"txt-selectall");
+  a.dirty = kRegionAll;
+}
 // 多行框（内容那一行）先看 y 落在第几行，再在那一行里看 x；单行框只问 x。
 void edit_caret_at(App &a, const ui::Item &it, float x, float y, bool select) {
   const int pos =
       it.line_h > 0.0f
-          ? ui::text_index_at(a.r2d, edit_buf(a), it.rect, it.text_x, it.line_h, x, y)
+          ? ui::text_index_at(a.r2d, edit_buf(a), it.rect, it.text_x, it.line_h, x, y, a.edit_scroll)
           : ui::text_index_at(a.r2d, edit_buf(a), it.text_x, x);
   edit_set_caret(a, pos, select);
 }
@@ -360,8 +533,9 @@ void edit_move_line(App &a, int dir, bool select) {
 
 bool edit_char(App &a, wchar_t c) {
   // 控制字符（Enter / Esc / 退格）从 WM_KEYDOWN 那一头进来，WM_CHAR 不产它们。
-  // 唯一的例外：内容框的 Ctrl+Enter 要真的落一个换行。
-  if (c < 0x20 && !(c == L'\n' && is_string_field(a.edit_id))) return false;
+  // 唯一的例外：内容框的 Ctrl+Enter 要真的落一个换行。0x7F 是 Ctrl+退格送来的 DEL，
+  // 按词删已经在 on_key 里做过，这里必须丢掉，否则内容行会多一个看不见的字。
+  if ((c < 0x20 && !(c == L'\n' && is_string_field(a.edit_id))) || c == 0x7f) return false;
   std::wstring &t = edit_buf(a);
   int lo, hi;
   edit_bounds(a, lo, hi);
@@ -381,6 +555,8 @@ bool edit_char(App &a, wchar_t c) {
   } else if (a.rename_track >= 0 && rest.size() >= 64) {
     return false;  // 通道名那一格；内容行没有上限，字条带想写多长写多长
   }
+  if (!a.edit_coalesce) edit_step_push(a);  // 连着敲的字符并成一步撤消
+  a.edit_coalesce = true;
   if (had_sel) {  // 全选/拖选都在此生效：先删掉选区，再从光标处插入
     t.erase(size_t(lo), size_t(hi - lo));
     a.edit_ts.caret = lo;
@@ -403,13 +579,80 @@ void edit_backspace(App &a) {
   int lo, hi;
   edit_bounds(a, lo, hi);
   if (hi > lo) {  // 有选区：删整段
+    edit_step_push(a);
     t.erase(size_t(lo), size_t(hi - lo));
   } else if (lo > 0) {  // 没选区：删光标左边一个字符
+    edit_step_push(a);
     t.erase(size_t(lo - 1), 1);
     lo -= 1;
   } else
     return;
+  a.edit_coalesce = false;  // 退格单独成一步，不和后面的敲字并
   a.edit_ts.caret = a.edit_ts.sel = lo;
+  a.dirty = kRegionAll;
+}
+
+// Ctrl+退格：删左边一个词。分词照抄 Blender，不自己发明：
+//   blenlib/intern/string_cursor_utf8.cc:34-126 的 eStrCursorDelimType / cursor_delim_type_unicode
+//   给出 7 类（标点 / 括号 / 运算符 / 引号 / 空白 / 杂符号 / 其余都算词）；:223-256 的
+//   STRCUR_DIR_PREV 分支是「先退一格取那一格的类别，再往左吞掉所有同类字符」。
+// 所以 "12.5" 一次只退掉 "5"（数字类），"-12.5" 退四次才清完；"***" 一次退三颗（同一类）。
+enum DelimKind {
+  kDelimAlnum = 0,
+  kDelimPunct,
+  kDelimBrace,
+  kDelimOperator,
+  kDelimQuote,
+  kDelimOther,
+  kDelimSpace,
+};
+
+DelimKind delim_kind(wchar_t c) {
+  switch (c) {  // 表按 cursor_delim_type_unicode 原样抄，顺序也照它
+    case L',': case L'.': case 0x2026: case 0x3002: case 0xFF0C: case 0xFF61:
+      return kDelimPunct;
+    case L'{': case L'}': case L'[': case L']': case L'(': case L')':
+    case 0x3010: case 0x3011: case 0xFF08: case 0xFF09:
+      return kDelimBrace;
+    case L'+': case L'-': case L'=': case L'~': case L'%': case L'/': case L'<': case L'>':
+    case L'^': case L'*': case L'&': case L'|':
+    case 0x2014: case 0x300A: case 0x300B: case 0xFF0F: case 0xFF5E:
+      return kDelimOperator;
+    case L'\'': case L'"': case L'`': case 0xB4:
+    case 0x2018: case 0x2019: case 0x201C: case 0x201D:
+      return kDelimQuote;
+    case L' ': case L'\t': case L'\n':
+      return kDelimSpace;
+    case L'\\': case L'@': case L'#': case L'$': case L':': case L';': case L'?': case L'!':
+    case 0xA3: case 0x80: case 0x3001: case 0xFF01: case 0xFF64: case 0xFF65:
+    case 0xFF1A: case 0xFF1B: case 0xFF1F:
+      return kDelimOther;
+    default:
+      return kDelimAlnum;  // 源码注释：Not quite true, but ok for now
+  }
+}
+
+void edit_backspace_word(App &a) {
+  std::wstring &t = edit_buf(a);
+  int lo, hi;
+  edit_bounds(a, lo, hi);
+  if (hi == lo) {
+    if (lo == 0) return;
+    hi = lo;
+    int i = lo - 1;  // 先退一格（use_init_step），那一格的类别就是这一趟的词类
+    const DelimKind d = delim_kind(t[size_t(i)]);
+    while (i > 0 && delim_kind(t[size_t(i - 1)]) == d) --i;
+    lo = i;
+  }
+  edit_step_push(a);
+  t.erase(size_t(lo), size_t(hi - lo));
+  a.edit_coalesce = false;  // 按词删单独成一步
+  a.edit_ts.caret = a.edit_ts.sel = lo;
+  if (trace_fp) {
+    wchar_t b[64];
+    swprintf(b, 64, L"txt-backword id=%d caret=%d", edit_item_id(a), lo);
+    trace(b);
+  }
   a.dirty = kRegionAll;
 }
 
@@ -417,12 +660,15 @@ void edit_del(App &a) {  // Delete 键：删光标右边一个字符（退格删
   std::wstring &t = edit_buf(a);
   int lo, hi;
   edit_bounds(a, lo, hi);
-  if (hi > lo)
+  if (hi > lo) {
+    edit_step_push(a);
     t.erase(size_t(lo), size_t(hi - lo));
-  else if (hi < int(t.size()))
+  } else if (hi < int(t.size())) {
+    edit_step_push(a);
     t.erase(size_t(hi), 1);
-  else
+  } else
     return;
+  a.edit_coalesce = false;
   a.edit_ts.caret = a.edit_ts.sel = lo;
   a.dirty = kRegionAll;
 }
@@ -433,8 +679,11 @@ void begin_edit(App &a, int id, const std::wstring &current) {
   a.edit_text = current;
   a.edit_ts = {0, int(current.size())};
   a.edit_anchor = -1;
+  a.edit_scroll = 0.0f;  // 新开的框从第一行看起
+  a.edit_sb_drag = false;
   a.rename_track = -1;
   a.rename_text.clear();
+  edit_stack_reset(a);  // 新的一格：上一条带的输入撤消不能落过来
   if (trace_fp) {
     wchar_t b[96];
     swprintf(b, 96, L"edit-begin id=%d caret=0 sel=%d text=%ls", id, int(current.size()),
@@ -451,6 +700,7 @@ void begin_rename(App &a, int track) {
   a.rename_text = a.project.tracks[track].name;
   a.edit_ts = {0, int(a.rename_text.size())};
   a.edit_anchor = -1;
+  edit_stack_reset(a);
   a.dirty = kRegionAll;
 }
 
@@ -459,6 +709,25 @@ void begin_rename(App &a, int track) {
 void begin_text_select(App &a, const ui::Item &it, float x, float y) {
   a.edit_anchor = a.edit_ts.caret;
   edit_caret_at(a, it, x, y, false);
+}
+
+// 多行文字框内部的竖滚动条：按在滑块上 = 开始拖滚动条（a.edit_sb_drag），不进文字选区。
+// 几何与 ui::but_text 画的那一条同一份（ui::text_scroll_geom），看到的 = 抓到的。
+bool edit_scroll_bar_press(App &a, const ui::Item &it, float fx, float fy) {
+  if (it.line_h <= 0.0f || !is_string_field(it.id)) return false;
+  const bool editing = a.edit_id == it.id;
+  const std::wstring text = editing ? a.edit_text : prop_text(a, it.id, props_clip(a));
+  Rect track, thumb;
+  if (!ui::text_scroll_geom(it.rect, it.line_h, text, editing ? a.edit_scroll : 0.0f, &track,
+                            &thumb))
+    return false;
+  if (!thumb.contains(fx, fy)) return false;
+  if (!editing) begin_edit(a, it.id, text);
+  a.edit_sb_drag = true;
+  a.edit_sb_y = fy;
+  a.edit_anchor = -1;
+  a.dirty |= kRProps;
+  return true;
 }
 
 // ---------------------------------------------------------------- 命中辅助
@@ -647,6 +916,12 @@ void on_lbutton_down(App &a, int x, int y) {
       a.dirty |= kRProps | kRViewport | kRLanes;
       return;
     }
+    if (base == kHitTKeyOp) {  // 内容键表每行的 + / -（低位：| (键下标 << 2) | 动作）
+      const int v = hit_val(id);
+      text_key_op(a, v >> 2, v & 3);
+      a.dirty |= kRProps | kRViewport | kRLanes;
+      return;
+    }
     if (base == kHitChan) {
       int p = hit_val(id), track = p >> 3, kind = p & 7;
       if (track < 0) return;
@@ -681,6 +956,9 @@ void on_lbutton_down(App &a, int x, int y) {
       // 文本框（内容那一行）：按下就进输入态，光标落在点的那里，拖动只拖选区。
       // 数值按钮那套横向拖动对一串字没有意义，所以这条路根本不进 ndrag。
       if (it->type == ui::Type::Text) {
+        // 多行框内滚动条的滑块：按下拖它滚框里的字（同左侧面板滚动条的 PropsScroll），
+        // 不进文字选区。
+        if (edit_scroll_bar_press(a, *it, fx, fy)) return;
         if (a.edit_id != id) begin_edit(a, id, prop_text(a, id, props_clip(a)));
         begin_text_select(a, *it, fx, fy);
         return;
@@ -735,6 +1013,20 @@ void on_mouse_move(App &a, int x, int y, bool down) {
     if (ch) a.dirty = kRegionAll;
     return;
   }
+  if (a.edit_sb_drag) {  // 正拖着多行框内滚动条的滑块：dy 1:1 进 edit_scroll（同 PropsScroll）
+    const ui::Item *ed = a.blk.find(edit_item_id(a));
+    if (ed) {
+      const float dy = float(y) - a.edit_sb_y;
+      if (dy != 0.0f) {
+        a.edit_sb_y = float(y);
+        const int lines = std::max(1, int(ui::text_lines(a.edit_text).size()));
+        const float over = std::max(0.0f, float(lines) * ed->line_h - ed->rect.h);
+        a.edit_scroll = std::clamp(a.edit_scroll + dy, 0.0f, over);
+        a.dirty |= kRProps;
+      }
+    }
+    return;
+  }
   if (a.edit_anchor >= 0) {  // 按住输入框里的字拖动：选区从按下那点拖到当前指针
     ui::Item *ed = a.blk.find(edit_item_id(a));
     if (ed) edit_caret_at(a, *ed, float(x), float(y), true);
@@ -782,6 +1074,10 @@ void on_mouse_move(App &a, int x, int y, bool down) {
 void on_lbutton_up(App &a) {
   a.ldown = false;
   a.edit_anchor = -1;  // 拖选结束：光标停在最后指到的那个字符边界
+  if (a.edit_sb_drag) {  // 松开多行框内滚动条：按下态提亮到此为止
+    a.edit_sb_drag = false;
+    a.dirty |= kRProps;
+  }
   if (a.ndrag.dragging) {
     const int id = a.ndrag.id;
     const bool moved = a.ndrag.moved;
@@ -858,11 +1154,38 @@ void on_key(App &a, WORD vk) {
     a.dirty = kRegionAll;
     return;
   }
-  // 输入期间不吃编辑快捷键（同 Blender 的 uiNumberField），但光标能动：
-  // 左右/Home/End 移动，按住 Shift 从光标处拖出选区，Backspace 删左边、Delete 删右边。
+  // 输入期间不吃编辑快捷键，但光标能动：左右/Home/End 移动，按住 Shift 从光标处拖出选区，
+  // Backspace 删左边、Delete 删右边。这一条是照 Blender 的 uiNumberField 来的
+  // （interface_handlers.cc:4320 起的 do_but_textedit：进来先判按钮在编辑态，再分键）。
   if (a.edit_id || a.rename_track >= 0) {
     const bool shift = (mods & kShift) != 0;
     const bool ren = a.rename_track >= 0;
+    // 键位照抄 Blender 的按钮文本框（interface_handlers.cc:4394-4472 的按键分支，
+    // 与 :3609 的 textedit_copypaste）：Ctrl+A 全选、Ctrl+C/X/V、Ctrl+退格按词删、
+    // Ctrl+Z 撤消、Ctrl+Shift+Z 重做。**Ctrl+Y 是 Windows 的习惯，Blender 没有**，
+    // 这里照样认（它不占别的键）。
+    if (mods & kCtrl) {
+      // Ctrl+退格 = 按词删（:4394 的 EVT_BACKSPACEKEY + textedit_jump_type_from_event）。
+      if (vk == VK_BACK) {
+        edit_backspace_word(a);
+        a.dirty = kRegionAll;
+        return;
+      }
+      bool handled = true;
+      switch (vk) {
+        case 'A': edit_select_all(a); break;
+        case 'C': edit_copy(a); break;
+        case 'X': edit_cut(a); break;
+        case 'V': edit_insert(a, clip_get_text()); break;
+        case 'Z': shift ? edit_redo_step(a) : edit_undo_step(a); break;
+        case 'Y': edit_redo_step(a); break;
+        default: handled = false; break;
+      }
+      if (handled) {
+        a.dirty = kRegionAll;
+        return;
+      }
+    }
     // 不带 Shift 的左右键先把选区收到靠移动方向的那一端，再走一格（所有文本框一致）。
     int c = a.edit_ts.caret;
     if (vk == VK_ESCAPE)
@@ -889,6 +1212,7 @@ void on_key(App &a, WORD vk) {
       edit_set_caret(a, INT_MAX, shift);
     else if ((vk == VK_UP || vk == VK_DOWN) && is_string_field(a.edit_id))
       edit_move_line(a, vk == VK_DOWN ? 1 : -1, shift);
+    edit_scroll_sync(a);  // 退格/删除/回车换行之后，多行框的滚动量跟着新行数与光标收
     a.dirty = kRegionAll;
     return;
   }
@@ -1256,7 +1580,7 @@ static LRESULT handle_msg(App &a, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CHAR:
       if (a.edit_id || a.rename_track >= 0) {
-        edit_char(a, wchar_t(wp));
+        if (edit_char(a, wchar_t(wp))) edit_scroll_sync(a);  // 多行框：打字后让滚动跟住光标
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
@@ -1608,6 +1932,20 @@ int WINAPI wWinMain(HINSTANCE self, HINSTANCE, PWSTR, int) {
   // 露脸那一刻 D3D 首帧还没 Present，DWM 显示的是类背景刷子的颜色 —— 注册时已设成
   // 界面背景色（见 hbrBackground），所以第一眼是深灰底而不是白表面；首帧紧随 UpdateWindow 画出。
   trace(L"window created");
+  // 工程旁的小库（SQLite）：默认就开，放在 exe 同级的 VEData 文件夹里（data_dir() 顺手把
+  // 文件夹建出来）。VSE_DB=0 可以关掉。已接的业务见 db.h 头注释（media 媒体索引）。
+  // 见 AI操作痕迹.md 的 SQLite 那一节。
+  if (db::enabled()) {
+    const std::wstring dir = data_dir();
+    if (dir.empty()) {
+      trace(L"数据库: 找不到可写的数据目录，本次不建库");
+    } else if (db::open(dir + L"\\VideoEditor.db")) {
+      // 自检失败是要让用户看见的（库坏了就别闷着），成功不打扰 —— VEData 里那只文件就是证据。
+      if (!db::self_test()) set_status(g, L"数据库自检失败：" + db::last_error());
+    } else {
+      trace(L"数据库打不开：" + db::last_error());
+    }
+  }
 
   // --drop 只给自动化验证用：自己造一个 HDROP 发给本窗口，走真实的 WM_DROPFILES 路径
   // （DragQueryFileW/DragQueryPoint/DragFinish），而不是直接调 import_paths 抄近路。
@@ -1636,6 +1974,9 @@ int WINAPI wWinMain(HINSTANCE self, HINSTANCE, PWSTR, int) {
     }
   }
 
+  // 位置参数一律当素材导入，程序不认领任何文件后缀。
+  // 「打开方式」把某个后缀指到本程序，那是用户在系统里做的决定；项目这边不参与，
+  // 不替用户登记、也不替用户撤销。工程只能由用户在程序内部主动打开。
   import_paths(g, files);
   // 播放头先落，再建文本带：add_text 的起点读的就是播放头（右键那一条也是），把 seek 排在它
   // 之前，「--seek + --text」交出的落位才和用户在界面里拖过去再点右键是同一个数。
