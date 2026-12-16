@@ -297,6 +297,7 @@ bool build_export(const Project &p, const std::wstring &out_path, ExportCommand 
   if (work.empty()) return fail(L"帧范围内没有任何条带：先调大「帧范围-结束」");
 
   std::vector<std::wstring> chains, vlab, alab;
+  bool any_libplacebo = false;
   auto add_black = [&](double dur, const std::wstring &tag) {
     chains.push_back(L"color=c=black:s=" + std::to_wstring(W) + L"x" + std::to_wstring(H) +
                      L":r=" + fr + L":d=" + fnum(dur) + L"[v" + tag + L"]");
@@ -663,14 +664,21 @@ bool build_export(const Project &p, const std::wstring &out_path, ExportCommand 
       trace(sp);
       // 叠画时画布底色要透明（libplacebo 的 fillcolor 默认就是 black@0）、输出要带 alpha，
       // 底下那层才透得上来。
-      chains.push_back(L"[" + stage + L"]libplacebo=inputs=1:w=" + std::to_wstring(W) + L":h=" +
-                       std::to_wstring(H) + L":pos_w='" + frame_expr(ew) + L"':pos_h='" +
-                       frame_expr(eh) + L"':pos_x='" + frame_expr(ex) + L"':pos_y='" +
-                       frame_expr(ey) + L"'" +
-                       (layered ? std::wstring(L":format=yuva420p:alpha_mode=straight")
-                                : std::wstring(L":fillcolor=black")) +
-                       place + L",fps=" + fr + pad + L",format=" + fmt_out + L",setsar=1[v" + tag +
-                       L"]");
+      // 每一个 libplacebo 实例默认都会自建一只 Vulkan 逻辑设备；本机驱动（Quadro P2200）
+      // 同一进程最多约 9 只，第 10 只 vkCreateDevice 返回 VK_ERROR_INITIALIZATION_FAILED。
+      // 文本键切片会把逐帧层拆成十几段 ⇒ 必须共用进程级的那一只设备：
+      // ffmpeg 全局 -init_hw_device vulkan=vk -filter_hw_device vk，每条链先 hwupload 成
+      // Vulkan 帧，libplacebo 开 inherit_device=1，再 hwdownload 回软件帧。rgba 保证
+      // 有无 alpha 两条路都能上传/下载。
+      any_libplacebo = true;
+      chains.push_back(L"[" + stage + L"]format=rgba,hwupload,libplacebo=inputs=1:inherit_device=1:w=" +
+                       std::to_wstring(W) + L":h=" + std::to_wstring(H) + L":pos_w='" +
+                       frame_expr(ew) + L"':pos_h='" + frame_expr(eh) + L"':pos_x='" +
+                       frame_expr(ex) + L"':pos_y='" + frame_expr(ey) + L"'" +
+                       (layered ? std::wstring(L":format=rgba:alpha_mode=straight")
+                                : std::wstring(L":format=rgba:fillcolor=black")) +
+                       L",hwdownload,format=rgba" + place + L",fps=" + fr + pad +
+                       L",format=" + fmt_out + L",setsar=1[v" + tag + L"]");
     } else {
       chains.push_back(L"color=c=" + (layered ? std::wstring(L"0x00000000") : std::wstring(L"black")) +
                        L":s=" + std::to_wstring(W) + L"x" + std::to_wstring(H) + L":r=" + fr +
@@ -864,6 +872,9 @@ bool build_export(const Project &p, const std::wstring &out_path, ExportCommand 
 
   cmd->args.clear();
   cmd->args = {L"-v", L"error", L"-nostdin", L"-y", L"-hide_banner"};
+  if (any_libplacebo)
+    cmd->args.insert(cmd->args.end(),
+                     {L"-init_hw_device", L"vulkan=vk", L"-filter_hw_device", L"vk"});
   for (size_t s = 0; s < srcs.size(); s++) {
     // 文本那一路给的是一张图，不是影片：-loop 1 把它铺成无限的，-framerate 决定每只复制帧
     // 占多少时间 —— 工程帧率，于是「第 n 只复制帧」正好就是时间线的第 n 格 tick，下面
