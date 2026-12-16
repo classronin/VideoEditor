@@ -287,6 +287,7 @@ bool solve_with_limits(float *a, float *b, float *c, float *d, float *h, const f
   std::vector<char> locked(n, 0), unlocks(n, 0);
   bool overshoot = false, unlocked = false;
   do {
+    overshoot = unlocked = false;
     if (!tridiagonal(a, b, c, d, h, n)) return false;
     bool all = false, was_locked = false;
     do {

@@ -2653,6 +2653,7 @@ void sync_preview(App &a) {
     // 解码这条路只有影片能走：声带不产画面，文本的画面是排版器现排的（clip_source_size），
     // 两者都没有源文件可解。
     if (c->kind != kStripMovie) continue;
+    if (!c->info) continue;  // 素材缺失时 MediaCache 给空：没有源可解，不能解引用
     // 解码尺寸按「条带在屏幕上的大小」要：画面不再缩放适配（见 clip_base_rect），源比画布大时
     // 屏幕上占的像素比画布还多，按画布解码等于把小图放大糊掉。上限取片段的像素网格
     // （Clip::res_w/h，没写过就是源本身）—— 声明得比源还大时也不必解那么细，源里没有
